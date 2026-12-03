@@ -384,19 +384,20 @@ kbd { display: inline-block; min-width: 24px; padding: 1px 7px; border-radius: 7
 .diff-row.cook-eat:has(input:not(:checked)) { opacity: 1; }
 .day footer { display: flex; flex-direction: column; gap: 6px; margin-top: auto; }
 .day footer small { color: var(--muted); font-size: .76rem; }
-.prep { display: flex; flex-direction: column; gap: 8px; }
-.prep h4 { display: flex; align-items: center; gap: 8px; font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; color: var(--yellow); }
+.prep { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; padding: 14px; border-radius: 18px; border: 2px solid color-mix(in srgb, var(--yellow) 65%, transparent); background: color-mix(in srgb, var(--yellow) 12%, var(--solid)); box-shadow: var(--shadow); }
+.prep.all-done { border-color: color-mix(in srgb, var(--green) 45%, transparent); background: color-mix(in srgb, var(--green) 7%, var(--solid)); }
+.prep h4 { display: flex; align-items: center; gap: 8px; font-size: .82rem; text-transform: uppercase; letter-spacing: .07em; color: var(--yellow); }
+.prep.all-done h4 { color: var(--green); }
 .prep h4 em { margin-left: auto; font-style: normal; text-transform: none; letter-spacing: 0; color: var(--muted); }
-.prep h4 .ic { width: 17px; height: 17px; }
-.prep-task { display: flex; align-items: flex-start; gap: 10px; width: 100%; min-height: 46px; padding: 11px 12px; text-align: left; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--yellow) 42%, transparent); background: color-mix(in srgb, var(--yellow) 10%, transparent); font-size: .9rem; font-weight: 600; line-height: 1.35; }
-.prep-task i { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; border: 2px solid var(--yellow); }
-.prep-task i .ic { width: 15px; height: 15px; stroke-width: 3; opacity: 0; }
-.prep-task span { min-width: 0; overflow-wrap: anywhere; align-self: center; }
-.prep-task[aria-pressed=true] { border-color: var(--stroke); background: var(--glass); color: var(--muted); }
-.prep-task[aria-pressed=true] i { border-color: var(--green); background: var(--green); color: #08110c; }
-.prep-task[aria-pressed=true] i .ic { opacity: 1; }
-.prep-task[aria-pressed=true] span { text-decoration: line-through; }
-.prep-today { margin-bottom: 18px; }
+.prep h4 .ic { width: 18px; height: 18px; }
+.prep-task { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 14px; background: var(--glass-2); border: 1px solid var(--stroke); }
+.prep-task p { font-size: .97rem; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.prep-task > .btn { width: 100%; }
+.prep-task.done p { color: var(--muted); text-decoration: line-through; font-weight: 600; }
+.prep-done { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.prep-done span { display: flex; align-items: center; gap: 6px; color: var(--green); font-weight: 700; font-size: .85rem; }
+.prep-done .ic { width: 17px; height: 17px; }
+.prep.prep-today { margin: 0 0 18px; padding: 16px; }
 .sync-steps { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; padding-left: 20px; }
 .sync-steps a { color: var(--accent); font-weight: 700; text-decoration: underline; }
 .sync-box .field { margin-bottom: 12px; }
@@ -1560,8 +1561,8 @@ const recipeValues = (r, portions) => { const t = recipeTotals(r, portions); ret
 const recipeAmount = (z, portions = 1) => `${fmtPlain(round(z.menge * portions))} ${z.einheit === 'Stück' ? 'Stk' : z.einheit}`;
 /* Zeilen wie "Danach auftauen: …" oder "Hinweis: …" gehören zum Tag, nicht zum Rezept: sie bleiben beim Verknüpfen stehen */
 /* Vorbereitungen ("Danach auftauen: …") bekommen eine eigene Liste zum Abhaken, "Hinweis:" bleibt beim Gericht */
-const PREP_LINE = /^\s*(danach|am vorabend|vorabend)\b|\b(auftauen|einfrieren)\b/i;
-const HINT_LINE = /^\s*(danach|hinweis|am vorabend|vorabend)\b|\b(auftauen|einfrieren)\b/i;
+const PREP_LINE = /^\s*(danach|am vorabend|vorabend|vorbereiten|vorbereitung)\b|\b(auftauen|einfrieren)\b|\b(ansetzen|einweichen)\W*$/i;
+const HINT_LINE = /^\s*(danach|hinweis|am vorabend|vorabend|vorbereiten|vorbereitung)\b|\b(auftauen|einfrieren)\b|\b(ansetzen|einweichen)\W*$/i;
 const noteLines = note => String(note || '').split(/\n|(?<=[.;])\s+(?=(?:Danach|Hinweis|Schon)\b)/);
 const hintLines = note => noteLines(note).filter(l => HINT_LINE.test(l)).map(l => l.trim());
 const infoLines = note => hintLines(note).filter(l => !PREP_LINE.test(l));
@@ -1880,7 +1881,7 @@ function unbookMeal(entryId) {
 /* "Schon heute Abend auftauen" gehört zum Tag davor, alles andere zum Tag der Mahlzeit */
 const prepDay = (e, line) => /^\s*(schon|am vorabend|vorabend|gestern)\b/i.test(line) && e.day !== weekdayIndex(today()) ? (e.day + 6) % 7 : e.day;
 function prepLabel(line) {
-  const t = line.trim().replace(/^hinweis\s*:\s*/i, '')
+  const t = line.trim().replace(/^(hinweis|vorbereiten|vorbereitung)\s*:\s*/i, '')
     .replace(/^danach\s+auftauen\b\s*:?\s*/i, 'Auftauen: ').replace(/^danach\b\s*:?\s*/i, '')
     .replace(/^(schon\s+)?(heute\s+abend\s*)?(\([^)]*\)\s*)?auftauen\s*:\s*/i, 'Auftauen: ').replace(/\.$/, '');
   return t.charAt(0).toUpperCase() + t.slice(1);
@@ -3576,12 +3577,14 @@ function mealTile(e) {
     <small>${values}</small>${mark}<small class="rz-mark">${r ? `${icon('book')} Rezept${recipeTotals(r).missing.length ? ' · Nährwerte unvollständig' : ''}` : 'Details'}${icon('chevron')}</small></button>${quick}${open ? mealPanel(e) : ''}</div>`;
 }
 const tilePortions = (e, r) => ui.mealPortions[e.id] || e.portionen || r.portionen;
-/* Vorbereitungen stehen für sich, mit eigenem Haken */
+/* Vorbereitungen bekommen ein eigenes Fenster unter den Mahlzeiten, nur wenn etwas ansteht */
 function prepBox(tasks, title, cls = '') {
   if (!tasks.length) return '';
   const open = tasks.filter(t => !t.done).length;
-  return `<div class="prep ${cls}"><h4>${icon('clock')} ${title}<em>${open ? `${open} offen` : 'alles erledigt'}</em></h4>
-    ${tasks.map(t => `<button type="button" class="prep-task" data-act="prep-tick" data-id="${t.meal.id}" data-line="${esc(t.line)}" aria-pressed="${t.done}"><i>${icon('check')}</i><span>${esc(t.label)}</span></button>`).join('')}</div>`;
+  const button = (t, c, glyph, label) => `<button type="button" class="btn ${c}" data-act="prep-tick" data-id="${t.meal.id}" data-line="${esc(t.line)}">${icon(glyph)} ${label}</button>`;
+  return `<div class="prep ${open ? '' : 'all-done'} ${cls}"><h4>${icon(open ? 'clock' : 'check')} ${title}<em>${open ? `${open} offen` : 'alles erledigt'}</em></h4>
+    ${tasks.map(t => `<div class="prep-task${t.done ? ' done' : ''}"><p>${esc(t.label)}</p>
+      ${t.done ? `<div class="prep-done"><span>${icon('check')} erledigt</span>${button(t, 'small ghost', 'undo', 'Zurücknehmen')}</div>` : button(t, 'primary', 'check', 'Erledigt')}</div>`).join('')}</div>`;
 }
 function tickPrep(mealId, line) {
   const done = togglePrep(mealId, line);
@@ -3590,7 +3593,7 @@ function tickPrep(mealId, line) {
   const { off, moved = [], gaps = [], to } = done.result;
   const list = moved.map(m => `${fmtQty(m.qty, m.unit)} ${m.name}`).join(', ');
   const where = to === 'eis' ? 'ins Eisfach' : 'in den Kühlschrank';
-  const text = off ? (moved.length ? `Haken entfernt, zurückgelegt: ${list}` : '')
+  const text = off ? (moved.length ? `Zurückgenommen, wieder zurückgelegt: ${list}` : '')
     : [moved.length ? `${list} ${where} umgelagert` : '', gaps.length ? `${to === 'eis' ? 'Nicht gefunden' : 'Nicht im Eisfach'}: ${gaps.join(', ')}` : ''].filter(Boolean).join('. ');
   if (text) toast(text, { actions: [undoAction(done.token)], type: gaps.length && !moved.length ? 'warn' : 'ok', ms: 9000, key: 'prep' });
 }
