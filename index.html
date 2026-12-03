@@ -384,6 +384,22 @@ kbd { display: inline-block; min-width: 24px; padding: 1px 7px; border-radius: 7
 .diff-row.cook-eat:has(input:not(:checked)) { opacity: 1; }
 .day footer { display: flex; flex-direction: column; gap: 6px; margin-top: auto; }
 .day footer small { color: var(--muted); font-size: .76rem; }
+.prep { display: flex; flex-direction: column; gap: 8px; }
+.prep h4 { display: flex; align-items: center; gap: 8px; font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; color: var(--yellow); }
+.prep h4 em { margin-left: auto; font-style: normal; text-transform: none; letter-spacing: 0; color: var(--muted); }
+.prep h4 .ic { width: 17px; height: 17px; }
+.prep-task { display: flex; align-items: flex-start; gap: 10px; width: 100%; min-height: 46px; padding: 11px 12px; text-align: left; border-radius: 14px; border: 1px solid color-mix(in srgb, var(--yellow) 42%, transparent); background: color-mix(in srgb, var(--yellow) 10%, transparent); font-size: .9rem; font-weight: 600; line-height: 1.35; }
+.prep-task i { flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 7px; border: 2px solid var(--yellow); }
+.prep-task i .ic { width: 15px; height: 15px; stroke-width: 3; opacity: 0; }
+.prep-task span { min-width: 0; overflow-wrap: anywhere; align-self: center; }
+.prep-task[aria-pressed=true] { border-color: var(--stroke); background: var(--glass); color: var(--muted); }
+.prep-task[aria-pressed=true] i { border-color: var(--green); background: var(--green); color: #08110c; }
+.prep-task[aria-pressed=true] i .ic { opacity: 1; }
+.prep-task[aria-pressed=true] span { text-decoration: line-through; }
+.prep-today { margin-bottom: 18px; }
+.sync-steps { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; padding-left: 20px; }
+.sync-steps a { color: var(--accent); font-weight: 700; text-decoration: underline; }
+.sync-box .field { margin-bottom: 12px; }
 .add-row { display: flex; gap: 10px; }
 .add-row input { flex: 1; min-width: 0; }
 .add-row .btn { flex: none; width: 52px; padding: 0; }
@@ -1174,7 +1190,9 @@ function save() {
   syncLinked();
   try { localStorage.setItem(KEY, JSON.stringify(S)); storageOk = true; }
   catch (e) { storageOk = false; }
+  onSave?.();
 }
+let onSave = null;   // der Abgleich hängt sich hier ein
 function mutate(fn) {
   const snapshot = clone(S);
   const result = fn();
@@ -1541,9 +1559,15 @@ function recipeTotals(r, portions = 1) {
 const recipeValues = (r, portions) => { const t = recipeTotals(r, portions); return { protein: t.p === null ? null : Math.round(t.p), kcal: t.k === null ? null : Math.round(t.k) }; };
 const recipeAmount = (z, portions = 1) => `${fmtPlain(round(z.menge * portions))} ${z.einheit === 'Stück' ? 'Stk' : z.einheit}`;
 /* Zeilen wie "Danach auftauen: …" oder "Hinweis: …" gehören zum Tag, nicht zum Rezept: sie bleiben beim Verknüpfen stehen */
-const HINT_LINE = /^\s*(danach|hinweis)/i;
-const hintLines = note => String(note || '').split('\n').filter(l => HINT_LINE.test(l)).map(l => l.trim());
-const plainNote = note => String(note || '').split('\n').filter(l => !HINT_LINE.test(l)).join('\n').trim();
+/* Vorbereitungen ("Danach auftauen: …") bekommen eine eigene Liste zum Abhaken, "Hinweis:" bleibt beim Gericht */
+const PREP_LINE = /^\s*(danach|am vorabend|vorabend)\b|\b(auftauen|einfrieren)\b/i;
+const HINT_LINE = /^\s*(danach|hinweis|am vorabend|vorabend)\b|\b(auftauen|einfrieren)\b/i;
+const noteLines = note => String(note || '').split(/\n|(?<=[.;])\s+(?=(?:Danach|Hinweis|Schon)\b)/);
+const hintLines = note => noteLines(note).filter(l => HINT_LINE.test(l)).map(l => l.trim());
+const infoLines = note => hintLines(note).filter(l => !PREP_LINE.test(l));
+const prepLines = note => hintLines(note).filter(l => PREP_LINE.test(l));
+const plainNote = note => noteLines(note).filter(l => !HINT_LINE.test(l)).join('\n').trim();
+const tileNote = note => noteLines(note).filter(l => !PREP_LINE.test(l)).join('\n').trim();
 const withHints = (text, note) => [text, ...hintLines(note)].filter(Boolean).join('\n');
 /* Zutatentext für den Wochenplan; "Kochen" liest daraus Mengen und Portionen */
 function recipeNote(r, portions) {
@@ -1604,7 +1628,8 @@ function linkPlan(list) {
     const fits = note => !squash(e.note) || squash(e.note) === squash(note);   // Tageshinweise zählen dabei nicht
     const same = o => o.day === e.day && (o.meal || '') === (e.meal || '') && normName(o.dish) === normName(e.dish) && fits(o.note);
     const was = old.find(o => o.done && same(o));   // "erledigt" bleibt beim selben Eintrag stehen, samt Buchung
-    const base = { id: uid(), ...e, ...(was ? { done: was.done, ...(was.booked ? { booked: was.booked } : {}), ...(was.noStock ? { noStock: true } : {}) } : {}) };
+    const ticked = old.find(o => o.prep?.length && same(o));   // Haken unter "Vorbereiten" ebenso
+    const base = { id: uid(), ...e, ...(ticked ? { prep: ticked.prep } : {}), ...(was ? { done: was.done, ...(was.booked ? { booked: was.booked } : {}), ...(was.noStock ? { noStock: true } : {}) } : {}) };
     const prev = old.find(o => o.rezeptId && same(o));
     const r = prev ? recipeById(prev.rezeptId) : S.rezepte.find(x => normName(x.name) === normName(e.dish));
     const portionen = prev?.portionen || r?.portionen;
@@ -1851,11 +1876,156 @@ function unbookMeal(entryId) {
   });
 }
 
+/* ---------- Vorbereiten: Auftauen, Einfrieren, Ansetzen zum Abhaken ---------- */
+/* "Schon heute Abend auftauen" gehört zum Tag davor, alles andere zum Tag der Mahlzeit */
+const prepDay = (e, line) => /^\s*(schon|am vorabend|vorabend|gestern)\b/i.test(line) && e.day !== weekdayIndex(today()) ? (e.day + 6) % 7 : e.day;
+function prepLabel(line) {
+  const t = line.trim().replace(/^hinweis\s*:\s*/i, '')
+    .replace(/^danach\s+auftauen\b\s*:?\s*/i, 'Auftauen: ').replace(/^danach\b\s*:?\s*/i, '')
+    .replace(/^(schon\s+)?(heute\s+abend\s*)?(\([^)]*\)\s*)?auftauen\s*:\s*/i, 'Auftauen: ').replace(/\.$/, '');
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+const prepState = (e, line) => (e.prep || []).find(x => x.t === line && diffDays(today(), x.d) < 7) || null;
+const prepTasks = day => S.week.flatMap(e => prepLines(e.note).filter(line => prepDay(e, line) === day)
+  .map(line => ({ meal: e, line, label: prepLabel(line), done: !!prepState(e, line) })));
+/* nur innerhalb von mutate(): Auftauen holt aus dem Eisfach, Einfrieren legt hinein */
+function movePrep(label) {
+  const to = /auftauen/i.test(label) ? 'kuehl' : /einfrieren/i.test(label) ? 'eis' : null;
+  const moved = [], gaps = [];
+  if (!to) return { to, moved, gaps };
+  const text = label.replace(/\b(auftauen|einfrieren)\b\s*:?/gi, ' ').replace(/\bfür\b[^,+;]*/gi, ' ');
+  for (const segment of cookSegments(text)) {
+    const parsed = parseQuick(segment.replace(FILLER, ' '));
+    if (!parsed.query) continue;
+    const hits = cookMatches(parsed.query).filter(i => to === 'kuehl' ? i.location === 'eis' : i.location !== 'eis');
+    const first = hits[0];
+    if (!first) { gaps.push(segment); continue; }
+    let need = resolveAmount(parsed, first) ?? (first.portion || first.qty);
+    for (const item of hits.filter(i => normName(i.name) === normName(first.name) && i.unit === first.unit)) {
+      if (!(need > 0.001)) break;
+      const qty = round(Math.min(need, item.qty));
+      const prev = { location: item.location, useBy: item.useBy, useByManual: item.useByManual, useByClosed: item.useByClosed, portion: item.portion };
+      let target = item;
+      if (qty >= item.qty - 0.001) { moveItem(item, to); if (to === 'kuehl') item.portion = null; }
+      else {
+        target = clone(item); target.id = uid(); target.qty = qty; target.start = qty; moveItem(target, to); target.portion = null;
+        item.qty = round(item.qty - qty);
+        S.items.push(target);
+      }
+      moved.push({ id: target.id, qty, name: target.name, unit: target.unit, prev, ...(target === item ? {} : { from: item.id }) });
+      need = round(need - qty);
+    }
+  }
+  return { to, moved, gaps };
+}
+function revertPrep(state) {
+  for (const m of [...(state.m || [])].reverse()) {
+    const item = S.items.find(i => i.id === m.id);
+    if (!item) continue;                                 // inzwischen aufgebraucht
+    const origin = m.from && S.items.find(i => i.id === m.from);
+    if (origin) { origin.qty = round(origin.qty + item.qty); origin.start = Math.max(origin.start, origin.qty); S.items = S.items.filter(i => i !== item); }
+    else Object.assign(item, m.prev);
+  }
+}
+function togglePrep(mealId, line) {
+  if (!S.week.some(e => e.id === mealId)) return null;
+  return mutate(() => {
+    const e = S.week.find(x => x.id === mealId);
+    const old = prepState(e, line), rest = (e.prep || []).filter(x => x.t !== line);
+    if (old) { revertPrep(old); e.prep = rest; return { off: true, moved: old.m || [], gaps: [] }; }
+    const r = movePrep(prepLabel(line));
+    e.prep = [...rest, { t: line, d: today(), ...(r.moved.length ? { m: r.moved } : {}) }];
+    return r;
+  });
+}
+const cleanPrep = list => (Array.isArray(list) ? list : []).filter(x => x && typeof x.t === 'string' && isDate(x.d)).slice(0, 12).map(x => ({
+  t: x.t.slice(0, 500), d: x.d,
+  ...(Array.isArray(x.m) && x.m.length ? { m: x.m.filter(m => m && m.prev && LOCS[m.prev.location] && m.qty > 0).slice(0, 20).map(m => ({
+    id: String(m.id), qty: Number(m.qty), name: String(m.name), unit: String(m.unit), ...(m.from ? { from: String(m.from) } : {}),
+    prev: { location: m.prev.location, useBy: m.prev.useBy || null, useByManual: !!m.prev.useByManual, useByClosed: m.prev.useByClosed || null, portion: Number(m.prev.portion) || null } })) } : {})
+}));
+
+/* ---------- Abgleich zwischen Geräten: Zusammenführen ---------- */
+/* Aussehen, Kopier-Haken und das Datum der letzten Sicherung bleiben je Gerät */
+const SHARED_SETTINGS = ['kcalGoal', 'proteinGoal', 'portionG', 'redDays', 'yellowDays', 'shelf'];
+const SHARED_LISTS = ['items', 'log', 'week', 'shopping', 'rezepte'];
+const syncData = state => ({
+  ...Object.fromEntries(SHARED_LISTS.map(k => [k, clone(state[k])])),
+  naehrwerte: clone(state.naehrwerte), taste: clone(state.taste),
+  settings: Object.fromEntries(SHARED_SETTINGS.map(k => [k, clone(state.settings[k])]))
+});
+const stable = v => v === undefined ? '-' : v === null || typeof v !== 'object' ? JSON.stringify(v)
+  : Array.isArray(v) ? '[' + v.map(stable).join(',') + ']'
+  : '{' + Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
+const byId = list => new Map(list.map(x => [x.id, x]));
+const canonData = d => stable({ ...d, ...Object.fromEntries(SHARED_LISTS.map(k => [k, [...d[k]].sort((a, b) => String(a.id).localeCompare(String(b.id)))])) });
+/* Drei Stände: der zuletzt gemeinsame, dieses Gerät, der Speicher. Wer etwas geändert hat, gewinnt; bei beiden dieses Gerät. */
+const pick = (b, l, r) => stable(l) === stable(r) ? l : stable(l) === stable(b) ? r : l;
+function mergeFields(b = {}, l = {}, r = {}) {
+  const out = {};
+  for (const k of new Set([...Object.keys(l), ...Object.keys(r)])) {
+    const v = pick(b[k], l[k], r[k]);
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+function mergeList(base, local, remote, isItem) {
+  const b = byId(base), r = byId(remote), out = [];
+  for (const id of new Set([...local.map(x => x.id), ...remote.map(x => x.id)])) {
+    const B = b.get(id), L = local.find(x => x.id === id), R = r.get(id);
+    if (B && (!L || !R)) continue;                       // irgendwo gelöscht oder aufgebraucht
+    if (!L || !R) { out.push(L || R); continue; }        // irgendwo neu
+    const merged = mergeFields(B, L, R);
+    if (isItem && B && L.qty !== B.qty && R.qty !== B.qty) {   // auf beiden Geräten davon genommen: beides zählt
+      merged.qty = round(R.qty + L.qty - B.qty);
+      if (merged.qty <= 0.001) continue;
+      merged.start = Math.max(merged.start, merged.qty);
+    }
+    out.push(merged);
+  }
+  return out;
+}
+/* gleiches Rezept auf beiden Geräten angelegt: nur eines behalten, Mahlzeiten darauf zeigen lassen */
+function uniqueRecipes(data) {
+  const kept = new Map(), swap = new Map();
+  for (const r of [...data.rezepte].sort((a, b) => a.id.localeCompare(b.id))) {
+    const key = looseName(r.name);
+    if (kept.has(key)) swap.set(r.id, kept.get(key).id); else kept.set(key, r);
+  }
+  if (!swap.size) return data;
+  data.rezepte = data.rezepte.filter(r => !swap.has(r.id));
+  data.week.forEach(e => { if (swap.has(e.rezeptId)) e.rezeptId = swap.get(e.rezeptId); });
+  return data;
+}
+function mergeData(base, local, remote) {
+  const out = Object.fromEntries(SHARED_LISTS.map(k => [k, mergeList(base[k], local[k], remote[k], k === 'items')]));
+  out.log.sort((a, b) => a.ts - b.ts);
+  out.naehrwerte = mergeFields(base.naehrwerte, local.naehrwerte, remote.naehrwerte);
+  out.taste = mergeFields(base.taste, local.taste, remote.taste);
+  out.settings = mergeFields(base.settings, local.settings, remote.settings);
+  return clone(uniqueRecipes(out));
+}
+/* Erstes Verbinden: ein Stand gilt, Rezepte und Nährwerte des anderen kommen dazu */
+function firstMerge(winner, other) {
+  const out = clone(winner), names = new Set(out.rezepte.map(r => looseName(r.name))), ids = new Set(out.rezepte.map(r => r.id));
+  for (const r of other.rezepte) if (!names.has(looseName(r.name)) && !ids.has(r.id)) out.rezepte.push(clone(r));
+  out.naehrwerte = { ...clone(other.naehrwerte), ...out.naehrwerte };
+  const t = out.taste;
+  if (!t.likes.length && !t.dislikes.length && !t.notes) out.taste = clone(other.taste);
+  return out;
+}
+/* geteilten Stand in die Form eines vollen Zustands bringen; Geräteeinstellungen bleiben */
+const withData = (state, data) => normalizeState({ ...data, version: 1, lastBackup: state.lastBackup,
+  settings: { ...data.settings, theme: state.settings.theme, exportOpts: state.settings.exportOpts } });
+/* nur Beispieldaten oder leer: hier gibt es nichts Eigenes zu bewahren */
+const isBlank = state => !state.rezepte.length && state.items.every(i => i.sample) && state.week.every(e => e.sample)
+  && state.shopping.every(e => e.sample) && state.log.every(e => e.before.sample);
+
 /* ---------- Blick auf die Woche: wer verbraucht was, was fehlt ---------- */
 const isSeasoning = name => [SALT, BROTH, SPICE].some(r => r.test(normName(name)));
 /* Mengen aus dem Zutatentext einer Mahlzeit ohne Rezept */
 function noteAmounts(note) {
-  const text = String(note || '').split('\n').filter(l => !/^\s*(danach|hinweis|zutaten (schon|einmal)|fertige portion)|auftauen/i.test(l))
+  const text = noteLines(note).filter(l => !HINT_LINE.test(l) && !/^\s*(zutaten (schon|einmal)|fertige portion)/i.test(l))
     .map(l => l.replace(/^\s*nachtisch\s*:/i, '').replace(/ansatz für\s*(\d+|zwei|drei|vier)\s*(portionen)?\s*:?/i, '')).join(', ');
   return cookSegments(text).filter(s => /[\d½⅓⅔¼¾]/.test(s) && !/wasser/i.test(s));
 }
@@ -2350,6 +2520,7 @@ function normalizeState(raw) {
     ...(isDate(e.done) ? { done: e.done } : {}),
     ...(Array.isArray(e.booked) ? { booked: e.booked.map(String).slice(0, 80) } : {}),
     ...(e.noStock ? { noStock: true } : {}),
+    ...(Array.isArray(e.prep) ? { prep: cleanPrep(e.prep) } : {}),
     ...(typeof e.rezeptId === 'string' && e.rezeptId ? { rezeptId: e.rezeptId.slice(0, 80), portionen: Math.max(1, Math.floor(Number(e.portionen)) || 1) } : {}) }));
   base.rezepte = cleanRecipes(raw.rezepte);
   adoptBookings(base);
@@ -3020,7 +3191,7 @@ function toggleOpen(id) {
 const MOUNT = {}, UPDATE = {};
 
 MOUNT.bestand = el => {
-  el.innerHTML = `<h1 class="sr-only">Bestand</h1><div id="b-banner"></div><div class="summary" id="b-summary"></div><div id="b-soon"></div>
+  el.innerHTML = `<h1 class="sr-only">Bestand</h1><div id="b-banner"></div><div class="summary" id="b-summary"></div><div id="b-prep"></div><div id="b-soon"></div>
     <div class="toolbar">
       <div class="tabs" id="b-tabs" role="tablist"><span class="ind"></span>${[...Object.entries(LOCS), ['alle', 'Alle']].map(([k, l]) => `<button type="button" role="tab" data-act="loc" data-loc="${k}">${k === 'alle' ? '' : icon(LOC_ICON[k])}<span>${l}</span><em></em></button>`).join('')}</div>
       <label class="search">${icon('search')}<input id="b-search" type="search" placeholder="Suchen" aria-label="Bestand durchsuchen"></label>
@@ -3063,6 +3234,7 @@ UPDATE.bestand = el => {
   const t = dayTotals(), soon = soonItems(), expired = soon.filter(i => status(i).expired).length;
   $('#b-summary', el).innerHTML = ring('protein', t.p, S.settings.proteinGoal, 'Protein', 'g', 'protein') + ring('kcal', t.k, S.settings.kcalGoal, 'Energie', 'kcal', 'energy') +
     `<div class="card stat warn ${expired ? 'lvl-red' : soon.length ? 'lvl-yellow' : 'lvl-green'}"><span class="stat-ic">${icon(soon.length ? 'clock' : 'check')}</span><div><p class="stat-label">Bald aufbrauchen</p><p class="stat-num"><b data-count="${soon.length}" data-key="soon">${soon.length}</b><span>Artikel</span></p><p class="stat-sub">${expired ? `${expired} davon über dem Datum` : soon.length ? 'nichts davon abgelaufen' : 'alles frisch'}</p></div></div>`;
+  $('#b-prep', el).innerHTML = prepBox(prepTasks(weekdayIndex(today())), 'Heute vorbereiten', 'card pad prep-today');
   $('#b-soon', el).innerHTML = soon.length ? `<section class="soon"><h2>Bald aufbrauchen</h2><div class="soon-row">${soon.map(i => {
     const st = status(i);
     return `<div class="card soon-card lvl-${st.level}">
@@ -3374,6 +3546,7 @@ UPDATE.woche = el => {
       <header><div><h3>${name}</h3><small>${pos === 0 ? 'heute' : fmtShort(addDays(today(), pos))}</small></div>
         <button type="button" class="act" data-act="plan-add" data-day="${d}" aria-label="Mahlzeit am ${name} hinzufügen">${icon('plus')}</button></header>
       ${list.map(mealTile).join('') || '<p class="muted free">noch frei</p>'}
+      ${prepBox(prepTasks(d), 'Vorbereiten')}
       ${list.length ? `<footer><div class="bar"><i data-bar="${Math.min(100, p / (S.settings.proteinGoal || 1) * 100)}" data-key="day-${d}"></i></div><small>${fmtNum(p, 0)} g Protein · ${fmtNum(k, 0)} kcal</small></footer>` : ''}
     </section>`;
   }).join('');
@@ -3398,10 +3571,29 @@ function mealTile(e) {
   const mark = !done ? '' : `<small class="done-mark">${icon(debt ? 'clock' : 'check')} ${debt ? `abgehakt ${fmtShort(e.done)}, aber nichts abgezogen` : e.noStock ? `abgehakt ${fmtShort(e.done)} ohne Abzug` : `gegessen ${fmtShort(e.done)} · abgezogen`}</small>`;
   /* zugeklappt reicht ein Tipp: heute "Gegessen", bei alten Haken ohne Buchung das Nachholen */
   const quick = open ? '' : debt ? eatButton(e, 'Jetzt vom Bestand abziehen') : !done && e.day === weekdayIndex(today()) ? eatButton(e, 'Gegessen') : '';
-  return `<div class="mealbox${open ? ' open' : ''}" data-meal="${e.id}"><button type="button" class="meal${debt ? ' debt' : done ? ' done' : ''}" data-act="meal-toggle" data-id="${e.id}" aria-expanded="${open}">${e.meal ? `<em>${esc(e.meal)}</em>` : ''}<span>${esc(e.dish)}</span>${e.note && !open ? `<span class="ing">${esc(e.note)}</span>` : ''}
+  const text = open ? '' : tileNote(e.note);
+  return `<div class="mealbox${open ? ' open' : ''}" data-meal="${e.id}"><button type="button" class="meal${debt ? ' debt' : done ? ' done' : ''}" data-act="meal-toggle" data-id="${e.id}" aria-expanded="${open}">${e.meal ? `<em>${esc(e.meal)}</em>` : ''}<span>${esc(e.dish)}</span>${text ? `<span class="ing">${esc(text)}</span>` : ''}
     <small>${values}</small>${mark}<small class="rz-mark">${r ? `${icon('book')} Rezept${recipeTotals(r).missing.length ? ' · Nährwerte unvollständig' : ''}` : 'Details'}${icon('chevron')}</small></button>${quick}${open ? mealPanel(e) : ''}</div>`;
 }
 const tilePortions = (e, r) => ui.mealPortions[e.id] || e.portionen || r.portionen;
+/* Vorbereitungen stehen für sich, mit eigenem Haken */
+function prepBox(tasks, title, cls = '') {
+  if (!tasks.length) return '';
+  const open = tasks.filter(t => !t.done).length;
+  return `<div class="prep ${cls}"><h4>${icon('clock')} ${title}<em>${open ? `${open} offen` : 'alles erledigt'}</em></h4>
+    ${tasks.map(t => `<button type="button" class="prep-task" data-act="prep-tick" data-id="${t.meal.id}" data-line="${esc(t.line)}" aria-pressed="${t.done}"><i>${icon('check')}</i><span>${esc(t.label)}</span></button>`).join('')}</div>`;
+}
+function tickPrep(mealId, line) {
+  const done = togglePrep(mealId, line);
+  if (!done) return;
+  refresh();
+  const { off, moved = [], gaps = [], to } = done.result;
+  const list = moved.map(m => `${fmtQty(m.qty, m.unit)} ${m.name}`).join(', ');
+  const where = to === 'eis' ? 'ins Eisfach' : 'in den Kühlschrank';
+  const text = off ? (moved.length ? `Haken entfernt, zurückgelegt: ${list}` : '')
+    : [moved.length ? `${list} ${where} umgelagert` : '', gaps.length ? `${to === 'eis' ? 'Nicht gefunden' : 'Nicht im Eisfach'}: ${gaps.join(', ')}` : ''].filter(Boolean).join('. ');
+  if (text) toast(text, { actions: [undoAction(done.token)], type: gaps.length && !moved.length ? 'warn' : 'ok', ms: 9000, key: 'prep' });
+}
 const eatButton = (e, label) => `<button type="button" class="btn primary meal-eat" data-act="meal-ate" data-id="${e.id}">${icon('check')} ${label}</button>`;
 function eatActions(e) {
   const back = label => `<button type="button" class="btn" data-act="meal-unate" data-id="${e.id}">${icon('undo')} ${label}</button>`;
@@ -3461,7 +3653,7 @@ function assignFromTile(entryId, recipeId) {
   toast('Rezept zugeordnet', { actions: [undoAction(token)] });
 }
 function mealPanel(e) {
-  const r = recipeFor(e), hints = hintLines(e.note);
+  const r = recipeFor(e), hints = infoLines(e.note);
   const day = hints.length ? `<section class="rz-day">${hints.map(l => `<p>${esc(l.replace(/^hinweis\s*:\s*/i, ''))}</p>`).join('')}</section>` : '';
   const button = (act, cls, glyph, label) => `<button type="button" class="btn ${cls}" data-act="${act}" data-id="${e.id}">${icon(glyph)} ${label}</button>`;
   if (!r) {
@@ -3851,7 +4043,7 @@ function openRecipe(recipe, entry = null, startPortions = null) {
       <div class="rz-chips"></div>
     </header>
     <div class="rz-body" tabindex="-1">
-      ${entry && hintLines(entry.note).length ? `<section class="rz-day">${hintLines(entry.note).map(l => `<p>${esc(l.replace(/^hinweis\s*:\s*/i, ''))}</p>`).join('')}</section>` : ''}
+      ${entry && infoLines(entry.note).length ? `<section class="rz-day">${infoLines(entry.note).map(l => `<p>${esc(l.replace(/^hinweis\s*:\s*/i, ''))}</p>`).join('')}</section>` : ''}
       <section>
         <div class="rz-sec"><h3>Zutaten</h3><div class="rz-portions"><span>Portionen</span><div class="stepper"><button type="button" data-p="-1" aria-label="Eine Portion weniger">${icon('minus')}</button><b aria-live="polite"></b><button type="button" data-p="1" aria-label="Eine Portion mehr">${icon('plus')}</button></div></div></div>
         <ul class="rz-ings"></ul>
@@ -4148,6 +4340,7 @@ MOUNT.setup = el => {
       <section class="card pad"><h2>Tagesziele</h2><div class="form-grid">${num('proteinGoal', 'Protein (g)')}${num('kcalGoal', 'Kalorien (kcal)')}</div></section>
       <section class="card pad"><h2>Warnungen und Portionen</h2><div class="form-grid three">${num('redDays', 'Rot ab Resttagen')}${num('yellowDays', 'Gelb ab Resttagen')}${num('portionG', 'Fleischportion (g)')}</div></section>
       <section class="card pad"><h2>Aussehen</h2>${seg('theme', [['dark', 'Dunkel'], ['light', 'Hell']], S.settings.theme)}</section>
+      <section class="card pad sync-box"><h2>Abgleich zwischen Handy und PC</h2><div id="s-sync"></div></section>
       <section class="card pad"><h2>Sicherung</h2><p class="muted" id="s-backup"></p><div class="actions">
         <button type="button" class="btn primary" data-act="export">${icon('download')} Als Datei sichern</button>
         <button type="button" class="btn" data-act="import">${icon('upload')} Datei laden</button>
@@ -4173,6 +4366,7 @@ MOUNT.setup = el => {
   $('#s-file', el).onchange = importFile;
 };
 UPDATE.setup = el => {
+  renderSync($('#s-sync', el));
   $$('[data-set]', el).forEach(i => { if (document.activeElement !== i) i.value = S.settings[i.dataset.set]; });
   $$('[data-shelf]', el).forEach(i => { const [c, l, o] = i.dataset.shelf.split('|'); if (document.activeElement !== i) i.value = S.settings.shelf[c][l][Number(o)]; });
   $$('[data-seg=theme] button', el).forEach(b => b.classList.toggle('active', b.dataset.v === S.settings.theme));
@@ -4216,7 +4410,7 @@ async function importText(text) {
   if (keep) next.rezepte = clone(S.rezepte);
   next.naehrwerte = { ...clone(S.naehrwerte), ...next.naehrwerte };
   const book = !keep && next.rezepte.length ? `, dazu ${next.rezepte.length} ${next.rezepte.length === 1 ? 'Rezept' : 'Rezepte'}` : '';
-  const ok = await confirmDialog('Sicherung laden?', `Die Datei enthält ${next.items.length} Artikel, ${next.week.length} Mahlzeiten und ${next.shopping.length} Einkaufseinträge${book}. Dein aktueller Stand wird ersetzt${keep ? ', das Rezeptbuch bleibt erhalten' : ''}.`, 'Ersetzen', true);
+  const ok = await confirmDialog('Sicherung laden?', `Die Datei enthält ${next.items.length} Artikel, ${next.week.length} Mahlzeiten und ${next.shopping.length} Einkaufseinträge${book}. Dein aktueller Stand wird ersetzt${keep ? ', das Rezeptbuch bleibt erhalten' : ''}.${syncConfig() ? ' Durch den Abgleich gilt das dann auch auf dem anderen Gerät.' : ''}`, 'Ersetzen', true);
   if (!ok) return false;
   const { token } = mutate(() => { S = next; });
   remountAll();
@@ -4231,6 +4425,175 @@ function importFile(e) {
   reader.onload = () => importText(String(reader.result));
   reader.onerror = () => toast('Datei konnte nicht gelesen werden.', { type: 'warn' });
   reader.readAsText(file);
+}
+
+/* ============================================================
+   Abgleich: ein privates GitHub-Projekt des Nutzers als gemeinsamer Speicher.
+   Der Zugangsschlüssel liegt nur auf dem Gerät (nicht in Sicherungen, nicht im Claude-Text).
+   ============================================================ */
+const SYNC_KEY = 'mealz.sync', SYNC_BASE = 'mealz.sync.base', SYNC_REPO = 'mealz-daten', SYNC_FILE = 'mealz.json';
+const NEW_REPO_URL = `https://github.com/new?name=${SYNC_REPO}&visibility=private`;
+const NEW_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new?name=Mealz+Abgleich&description=Mealz+Abgleich&expires_in=none&contents=write';
+const sync = { busy: false, again: false, timer: 0, note: '', warned: '' };
+function stored(key) { try { return JSON.parse(localStorage.getItem(key)); } catch (e) { return null; } }
+const syncConfig = () => stored(SYNC_KEY);
+const keep = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+function syncForget() { localStorage.removeItem(SYNC_KEY); localStorage.removeItem(SYNC_BASE); sync.note = ''; }
+function syncOff() { syncForget(); refresh(); toast('Abgleich auf diesem Gerät getrennt. Deine Daten bleiben hier und im Speicher.'); }
+const toBase64 = text => { const b = new TextEncoder().encode(text); let out = ''; for (let i = 0; i < b.length; i += 32768) out += String.fromCharCode(...b.subarray(i, i + 32768)); return btoa(out); };
+const fromBase64 = data => new TextDecoder().decode(Uint8Array.from(atob(data.replace(/\s/g, '')), c => c.charCodeAt(0)));
+
+async function github(token, path, { method = 'GET', body, raw = false } = {}) {
+  let res;
+  try {
+    res = await fetch('https://api.github.com' + path, { method, cache: 'no-store', body: body && JSON.stringify(body),
+      headers: { Authorization: `Bearer ${token}`, Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json' } });
+  } catch (e) { throw Object.assign(new Error('Keine Verbindung. Es wird später abgeglichen.'), { offline: true }); }
+  if (res.ok) return raw ? res.text() : res.json();
+  const message = res.status === 401 ? 'Der Schlüssel ist ungültig oder abgelaufen.'
+    : res.status === 403 ? 'Keine Berechtigung. Der Schlüssel braucht „Contents: Read and write“ für mealz-daten.'
+    : `GitHub antwortet mit Fehler ${res.status}.`;
+  throw Object.assign(new Error(message), { status: res.status });
+}
+/* liefert { sha, data, device, at } oder null, wenn noch nichts gespeichert ist */
+async function readRemote(cfg) {
+  const path = `/repos/${cfg.repo}/contents/${SYNC_FILE}`;
+  let file;
+  try { file = await github(cfg.token, path); }
+  catch (e) { if (e.status === 404) return null; throw e; }
+  const text = file.content ? fromBase64(file.content) : await github(cfg.token, path, { raw: true });
+  const box = JSON.parse(text);
+  return { sha: file.sha, data: syncData(normalizeState({ ...box.data, version: 1 })), device: box.device || 'anderes Gerät', at: box.at || '' };
+}
+const deviceName = () => /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad/.test(navigator.userAgent) ? 'iPad' : /Android/.test(navigator.userAgent) ? 'Android-Handy' : 'PC';
+const writeRemote = (cfg, data, sha) => github(cfg.token, `/repos/${cfg.repo}/contents/${SYNC_FILE}`, { method: 'PUT',
+  body: { message: `Mealz-Stand (${deviceName()})`, content: toBase64(JSON.stringify({ app: 'mealz', device: deviceName(), at: new Date().toISOString(), data })), ...(sha ? { sha } : {}) } });
+const localData = () => syncData(normalizeState(clone(S)));
+function adopt(data) {
+  S = withData(S, data);
+  undoStack.length = 0;      // "Rückgängig" würde sonst Änderungen des anderen Geräts zurücknehmen
+  save(); applyTheme(); refresh();
+}
+/* während ein Fenster offen ist oder getippt wird, wird nichts ausgetauscht */
+const uiBusy = () => dlg.open || (/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) && !['checkbox', 'radio', 'button', 'file'].includes(document.activeElement.type));
+function syncStatus(note) { sync.note = note; const box = $('#s-sync'); if (box) renderSync(box); }
+function scheduleSync(ms = 1500) { if (!syncConfig()) return; clearTimeout(sync.timer); sync.timer = setTimeout(() => syncNow(), ms); }
+
+async function syncNow(reason = 'auto') {
+  const cfg = syncConfig();
+  if (!cfg) return;
+  if (sync.busy) { sync.again = true; return; }
+  if (reason !== 'manual' && uiBusy()) { scheduleSync(4000); return; }
+  sync.busy = true;
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const remote = await readRemote(cfg);
+      if (syncConfig()?.token !== cfg.token) return;
+      if (reason !== 'manual' && uiBusy()) { scheduleSync(4000); return; }
+      let base = stored(SYNC_BASE), local = localData(), changedHere = false;
+      if (remote && !base) {                       // Speicher dieses Geräts wurde zurückgesetzt
+        if (!isBlank(S)) { await chooseStart(cfg, remote); return; }
+        adopt(remote.data); keep(SYNC_BASE, remote.data); base = remote.data; local = localData(); changedHere = true;
+      } else if (remote) {
+        const merged = mergeData(base, local, remote.data);
+        if (canonData(merged) !== canonData(local)) { adopt(merged); changedHere = true; }
+        keep(SYNC_BASE, remote.data);              // ab jetzt ist der Speicherstand hier eingearbeitet
+        local = localData();
+      }
+      if (!remote || canonData(local) !== canonData(remote.data)) {
+        try { await writeRemote(cfg, local, remote?.sha); }
+        catch (e) { if (e.status === 409 || e.status === 422) continue; throw e; }
+        keep(SYNC_BASE, local);
+      }
+      if (changedHere && remote) toast(`Neuer Stand übernommen (${remote.device})`, { ms: 3000, key: 'sync' });
+      sync.warned = '';
+      syncStatus(`Zuletzt abgeglichen um ${new Date().toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr.`);
+      if (reason === 'manual') toast('Abgeglichen', { key: 'sync' });
+      return;
+    }
+    scheduleSync(5000);
+  } catch (e) {
+    syncStatus(e.message);
+    if (reason === 'manual' || (!e.offline && sync.warned !== e.message)) { sync.warned = e.message; toast(`Abgleich: ${e.message}`, { type: 'warn', ms: 8000, key: 'sync' }); }
+  } finally {
+    sync.busy = false;
+    if (sync.again) { sync.again = false; scheduleSync(); }
+  }
+}
+
+/* Beide Seiten haben schon eigene Daten: der Nutzer entscheidet, was gilt. Rezepte werden immer zusammengelegt. */
+function chooseStart(cfg, remote) {
+  return new Promise(resolve => {
+    const count = d => `${d.items.length} Artikel, ${d.week.length} Mahlzeiten, ${d.rezepte.length} Rezepte`;
+    const when = remote.at ? new Date(remote.at).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : '';
+    const mine = localData();
+    let picked = false;
+    openDialog('Welcher Stand soll gelten?', `<p class="dlg-text">Bestand, Wochenplan, Einkauf und „Heute“ kommen von einer Seite. <b>Rezepte werden von beiden zusammengelegt.</b></p>
+      <p class="dlg-text"><b>Speicher</b> (${esc(remote.device)}${when ? ', ' + when : ''}): ${count(remote.data)}<br><b>Dieses Gerät</b>: ${count(mine)}</p>
+      <div class="dlg-actions"><button type="button" class="btn" data-pick="here">Dieses Gerät gilt</button><button type="button" class="btn primary" data-pick="remote">Speicher gilt</button></div>`, d => {
+      $$('[data-pick]', d).forEach(b => b.onclick = async () => {
+        picked = true;
+        const merged = b.dataset.pick === 'remote' ? firstMerge(remote.data, mine) : firstMerge(mine, remote.data);
+        closeDialog();
+        try { localStorage.setItem(KEY + '.vor-abgleich', JSON.stringify(S)); } catch (e) {}
+        adopt(merged); keep(SYNC_BASE, remote.data);
+        resolve(true); setTimeout(() => syncNow('manual'), 50);
+      });
+    });
+    dlg.addEventListener('close', () => { if (!picked) { syncForget(); refresh(); toast('Nicht verbunden. Nichts geändert.', { type: 'warn' }); resolve(false); } }, { once: true });
+  });
+}
+
+async function syncConnect() {
+  const input = $('#s-token'), token = input.value.trim();
+  if (!token) { shake(input); return; }
+  syncStatus('Verbinde …');
+  try {
+    const user = await github(token, '/user');
+    const repo = `${user.login}/${SYNC_REPO}`;
+    let info;
+    try { info = await github(token, `/repos/${repo}`); }
+    catch (e) { if (e.status === 404) throw new Error(`Projekt „${SYNC_REPO}“ nicht gefunden. Ist es angelegt und beim Schlüssel ausgewählt?`); throw e; }
+    if (!info.private) throw new Error(`„${SYNC_REPO}“ ist öffentlich. Stelle es auf privat, vorher speichere ich dort nichts.`);
+    const cfg = { token, repo };
+    const remote = await readRemote(cfg);
+    if (!remote) { if (isBlank(S)) { removeSampleData(); save(); } await writeRemote(cfg, localData()); }
+    syncForget(); keep(SYNC_KEY, cfg);
+    input.value = ''; input.blur();
+    if (!remote) keep(SYNC_BASE, localData());
+    else if (isBlank(S)) { adopt(remote.data); keep(SYNC_BASE, remote.data); }
+    else if (!await chooseStart(cfg, remote)) return;
+    refresh(); toast('Verbunden. Ab jetzt wird automatisch abgeglichen.');
+    syncNow('manual');
+  } catch (e) {
+    syncStatus('');
+    toast(`Abgleich: ${e.message}`, { type: 'warn', ms: 12000, key: 'sync' });
+  }
+}
+
+function renderSync(box) {
+  if (!box) return;
+  const cfg = syncConfig(), mode = cfg ? 'on' : 'off';
+  if (box.dataset.mode !== mode) {              // nicht bei jedem Auffrischen neu bauen, sonst verschwindet Getipptes
+    box.dataset.mode = mode;
+    box.innerHTML = cfg ? `<p class="muted">Verbunden mit <b>${esc(cfg.repo)}</b> (privat). Änderungen werden automatisch ausgetauscht, sobald Internet da ist.</p><p class="muted" data-note></p>
+      <div class="actions"><button type="button" class="btn primary" data-act="sync-now">${icon('upload')} Jetzt abgleichen</button><button type="button" class="btn ghost" data-act="sync-off">${icon('x')} Trennen</button></div>`
+    : `<p class="muted">Dein Stand liegt dann zusätzlich in einem privaten Projekt in deinem GitHub-Konto.</p>
+      <ol class="sync-steps"><li><a href="${NEW_REPO_URL}" target="_blank" rel="noopener">Privates Projekt anlegen</a> (nur einmal): „Create repository“.</li>
+      <li><a href="${NEW_TOKEN_URL}" target="_blank" rel="noopener">Schlüssel erstellen</a>: bei „Repository access“ <b>Only select repositories</b> → <b>${SYNC_REPO}</b>, unten „Generate token“, dann kopieren.</li>
+      <li>Schlüssel hier einfügen und verbinden.</li></ol>
+      <label class="field"><span>Schlüssel</span><input id="s-token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…"></label>
+      <p class="muted" data-note></p><div class="actions"><button type="button" class="btn primary" data-act="sync-connect">${icon('check')} Verbinden</button></div>`;
+  }
+  $('[data-note]', box).textContent = sync.note;
+}
+function setupSync(loaded) {
+  if (loaded !== 'ok') localStorage.removeItem(SYNC_BASE);   // frisch gestartet: den Speicher nicht als gelöscht behandeln
+  onSave = () => { if (!sync.busy) scheduleSync(); else sync.again = true; };
+  addEventListener('online', () => syncNow());
+  document.addEventListener('visibilitychange', () => syncNow());
+  setInterval(() => { if (!document.hidden) syncNow(); }, 12000);
+  syncNow();
 }
 
 /* ============================================================
@@ -4320,6 +4683,10 @@ const ACTIONS = {
   },
   'meal-edit': b => { const e = S.week.find(x => x.id === b.dataset.id); if (e) planDialog(e.day, e); },
   'meal-ate': b => eatFromPlan(b.dataset.id),
+  'prep-tick': b => tickPrep(b.dataset.id, b.dataset.line),
+  'sync-connect': () => syncConnect(),
+  'sync-now': () => syncNow('manual'),
+  'sync-off': () => syncOff(),
   'meal-unate': b => unateFromPlan(b.dataset.id),
   'meal-assign': b => assignFromTile(b.dataset.id, b.dataset.rid),
   'meal-portion': b => {
@@ -4378,7 +4745,8 @@ const ACTIONS = {
   },
   'sample-add': () => { const { token } = mutate(addSampleData); refresh(); toast('Beispieldaten geladen', { actions: [undoAction(token)] }); },
   wipe: async () => {
-    if (!await confirmDialog('Alles löschen?', 'Bestand, Verlauf, Wochenplan, Rezeptbuch, Einkaufsliste, Geschmacksprofil und Einstellungen werden zurückgesetzt. Erstelle vorher eine Sicherung, wenn du etwas behalten willst.', 'Alles löschen', true)) return;
+    if (!await confirmDialog('Alles löschen?', 'Bestand, Verlauf, Wochenplan, Rezeptbuch, Einkaufsliste, Geschmacksprofil und Einstellungen werden zurückgesetzt. Erstelle vorher eine Sicherung, wenn du etwas behalten willst. Ein eingerichteter Abgleich wird auf diesem Gerät getrennt, der Speicher bleibt.', 'Alles löschen', true)) return;
+    syncForget();
     const { token } = mutate(() => { const theme = S.settings.theme; S = emptyState(); S.settings.theme = theme; S.taste = { likes: [], dislikes: [], notes: '' }; });
     remountAll();
     toast('Alles zurückgesetzt', { actions: [{ label: 'Rückgängig', run: () => { if (undo(token)) remountAll(); } }] });
@@ -4453,6 +4821,7 @@ function init() {
   setInterval(checkDay, 60000);
   document.fonts?.ready.then(() => { placeIndicator($('#topnav')); });
   setupWebApp();
+  setupSync(loaded);
 }
 /* Nur wenn die App von einer Webadresse kommt (Handy): offline verfügbar machen. Beim Doppelklick-Start passiert nichts. */
 function setupWebApp() {
