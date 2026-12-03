@@ -365,6 +365,15 @@ kbd { display: inline-block; min-width: 24px; padding: 1px 7px; border-radius: 7
 .day.today { border-color: color-mix(in srgb, var(--accent) 70%, transparent); background: linear-gradient(165deg, color-mix(in srgb, var(--accent) 17%, transparent), var(--glass) 60%); box-shadow: 0 10px 40px color-mix(in srgb, var(--accent) 22%, transparent); }
 .day header { display: flex; justify-content: space-between; align-items: center; }
 .day header small { color: var(--muted); font-size: .76rem; }
+.day.past { border-style: dashed; }
+.missed { grid-column: 1 / -1; }
+.missed summary { display: flex; align-items: center; gap: 10px; padding: 13px 16px; border-radius: 16px; cursor: pointer; list-style: none; font-weight: 700; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 10%, transparent); border: 1px solid color-mix(in srgb, var(--yellow) 35%, transparent); }
+.missed summary::-webkit-details-marker { display: none; }
+.missed summary span { flex: 1; }
+.missed summary svg { width: 19px; height: 19px; flex: none; }
+.missed[open] summary { margin-bottom: 14px; }
+.missed[open] summary svg:last-child { transform: rotate(180deg); }
+.day.past header small { color: var(--yellow); }
 .day.today header small { color: var(--accent); font-weight: 800; text-transform: uppercase; letter-spacing: .08em; }
 .meal { text-align: left; display: flex; flex-direction: column; gap: 2px; padding: 11px 12px; border-radius: 14px; background: var(--glass-2); border: 1px solid var(--stroke); transition: transform .4s var(--spring), border-color .2s; }
 .meal:hover { transform: translateY(-2px); border-color: var(--accent); }
@@ -1736,7 +1745,7 @@ function linkPlan(list) {
   const old = S.week, squash = s => plainNote(s).replace(/\s+/g, ' ').trim();
   return list.map(e => {
     const fits = note => !squash(e.note) || squash(e.note) === squash(note);   // Tageshinweise zählen dabei nicht
-    const same = o => o.day === e.day && (o.meal || '') === (e.meal || '') && normName(o.dish) === normName(e.dish) && fits(o.note);
+    const same = o => o.date === e.date && (o.meal || '') === (e.meal || '') && normName(o.dish) === normName(e.dish) && fits(o.note);
     const was = old.find(o => o.done && same(o));   // "erledigt" bleibt beim selben Eintrag stehen, samt Buchung
     const ticked = old.find(o => o.prep?.length && same(o));   // Haken unter "Vorbereiten" ebenso
     const base = { id: uid(), ...e, ...(ticked ? { prep: ticked.prep } : {}), ...(was ? { done: was.done, ...(was.booked ? { booked: was.booked } : {}), ...(was.noStock ? { noStock: true } : {}) } : {}) };
@@ -1759,8 +1768,24 @@ const sortedRecipes = () => [...S.rezepte].sort((a, b) => MEALTYPES.indexOf(a.ka
 const recipesToJson = () => JSON.stringify({ rezepte: S.rezepte }, null, 2);
 
 /* ---------- Bestand und Rezepte: Check und "Gekocht" ---------- */
-/* eine erledigte Mahlzeit gilt eine Woche lang, danach ist derselbe Wochentag wieder offen */
-const isDone = e => !!e.done && diffDays(today(), e.done) < 7;
+const isDone = e => !!e.done;
+/* Jede Mahlzeit hat ein Datum, "day" (Wochentag) wird daraus abgeleitet. */
+const PAST_DAYS = 3;                                       // so lange bleibt Vergangenes ohne Buchung sichtbar
+const isoTag = d => `${DAYS[weekdayIndex(d)]} ${fmtShort(d)}`;
+const dayTag = d => { const n = diffDays(d, today()); return n >= 0 && n < 7 ? DAYS[weekdayIndex(d)] : isoTag(d); };
+const nextDay = (wd, from = today()) => addDays(from, (wd - weekdayIndex(from) + 7) % 7);
+const nearDay = (wd, ref) => addDays(ref, (wd - weekdayIndex(ref) + 10) % 7 - 3);
+/* für Einträge aus der Zeit, als der Plan nur Wochentage kannte */
+const oldDate = (wd, done) => isDate(done) ? nearDay(wd, done) : nextDay(wd);
+const missedMeal = e => !e.done && e.date < today() && diffDays(today(), e.date) <= PAST_DAYS;
+const shownMeal = e => e.date >= today() || missedMeal(e);
+const mealOrder = (a, b) => a.date.localeCompare(b.date) || mealSlot(a.meal) - mealSlot(b.meal);
+/* Tage der Wochenansicht: Verpasstes, dann heute bis zur letzten geplanten Mahlzeit, mindestens eine Woche */
+function planDates() {
+  const t = today(), missed = [...new Set(S.week.filter(missedMeal).map(e => e.date))].sort();
+  const last = S.week.reduce((a, e) => e.date > a ? e.date : a, addDays(t, 6));
+  return [...missed, ...Array.from({ length: Math.min(21, diffDays(last, t) + 1) }, (x, i) => addDays(t, i))];
+}
 /* angebrochene Zeilen zuerst, sonst die mit dem frühesten "aufbrauchen bis" */
 const useOrder = (a, b) => (b.opened ? 1 : 0) - (a.opened ? 1 : 0) || byUrgency(a, b);
 /* abgezogen wird über den Code; Artikel ohne Code (Beispieldaten) zählen über den Namen */
@@ -1993,7 +2018,7 @@ function unbookMeal(entryId) {
 
 /* ---------- Vorbereiten: Auftauen, Einfrieren, Ansetzen zum Abhaken ---------- */
 /* "Schon heute Abend auftauen" gehört zum Tag davor, alles andere zum Tag der Mahlzeit */
-const prepDay = (e, line) => /^\s*(schon|am vorabend|vorabend|gestern)\b/i.test(line) && e.day !== weekdayIndex(today()) ? (e.day + 6) % 7 : e.day;
+const prepDay = (e, line) => /^\s*(schon|am vorabend|vorabend|gestern)\b/i.test(line) && e.date !== today() ? addDays(e.date, -1) : e.date;
 function prepLabel(line) {
   const t = line.trim().replace(/^(hinweis|vorbereiten|vorbereitung)\s*:\s*/i, '')
     .replace(/^danach\s+auftauen\b\s*:?\s*/i, 'Auftauen: ').replace(/^danach\b\s*:?\s*/i, '')
@@ -2001,7 +2026,7 @@ function prepLabel(line) {
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 const prepState = (e, line) => (e.prep || []).find(x => x.t === line && diffDays(today(), x.d) < 7) || null;
-const prepTasks = day => S.week.flatMap(e => prepLines(e.note).filter(line => prepDay(e, line) === day)
+const prepTasks = date => S.week.flatMap(e => prepLines(e.note).filter(line => prepDay(e, line) === date)
   .map(line => ({ meal: e, line, label: prepLabel(line), done: !!prepState(e, line) })));
 /* nur innerhalb von mutate(): Auftauen holt aus dem Eisfach, Einfrieren legt hinein */
 function movePrep(label) {
@@ -2145,14 +2170,14 @@ function noteAmounts(note) {
     .map(l => l.replace(/^\s*nachtisch\s*:/i, '').replace(/ansatz für\s*(\d+|zwei|drei|vier)\s*(portionen)?\s*:?/i, '')).join(', ');
   return cookSegments(text).filter(s => /[\d½⅓⅔¼¾]/.test(s) && !/wasser/i.test(s));
 }
-/* Spielt die offenen Mahlzeiten der nächsten 7 Tage der Reihe nach durch, ohne etwas zu ändern.
+/* Spielt die offenen Mahlzeiten ab heute der Reihe nach durch, ohne etwas zu ändern.
    Liegen fertige Portionen im Bestand, werden zuerst die gegessen. */
 function simulateWeek({ withFree = true } = {}) {
   const left = new Map(), uses = new Map(), missing = [], unread = [], blind = [];
   let free = 0, linked = 0;
   const use = (parts, pos) => parts.forEach(x => { if (!uses.has(x.id)) uses.set(x.id, []); uses.get(x.id).push({ pos, qty: x.qty }); });
-  weekOrder().forEach((day, pos) => {
-    for (const e of S.week.filter(e => e.day === day && !isDone(e))) {
+  planDates().filter(d => d >= today()).forEach((date, pos) => {
+    for (const e of S.week.filter(e => e.date === date && !isDone(e))) {
       const r = recipeFor(e);   // wie beim "Gegessen": gleicher Name zählt auch ohne Verknüpfung
       if (r) {
         linked++;
@@ -2161,7 +2186,7 @@ function simulateWeek({ withFree = true } = {}) {
         if (ready.rest <= 0.001) continue;
         for (const row of planRecipe(r, ready.rest, left)) {
           use(row.parts, pos);
-          if (row.rest > 0.001) missing.push({ name: row.z.artikel, code: row.z.code, unit: row.z.einheit === 'Stück' ? 'Stk' : row.z.einheit, qty: row.rest, day, noPiece: row.state === 'unit' });
+          if (row.rest > 0.001) missing.push({ name: row.z.artikel, code: row.z.code, unit: row.z.einheit === 'Stück' ? 'Stk' : row.z.einheit, qty: row.rest, date, noPiece: row.state === 'unit' });
         }
         continue;
       }
@@ -2171,25 +2196,25 @@ function simulateWeek({ withFree = true } = {}) {
       const ready = takeAmount(1, 'Stück', finishedDishes({ name: title }), left);
       if (ready.parts.length) { use(ready.parts, pos); continue; }
       const segments = noteAmounts(e.note);
-      if (!segments.length && !/^\s*(zutaten (schon|einmal)|fertige portion)/i.test(e.note || '')) blind.push(`${DAYS[day]} ${e.dish}`);
+      if (!segments.length && !/^\s*(zutaten (schon|einmal)|fertige portion)/i.test(e.note || '')) blind.push(`${dayTag(date)} ${e.dish}`);
       for (const segment of segments) {
         const parsed = parseQuick(segment.replace(FILLER, ' '));
         const first = parsed.query ? cookMatches(parsed.query)[0] : null;
         if (first && isSeasoning(first.name)) continue;
         const amount = first ? resolveAmount(parsed, first) : null;
-        if (!(amount > 0)) { unread.push({ segment, day }); continue; }
+        if (!(amount > 0)) { unread.push({ segment, date }); continue; }
         const t = takeAmount(amount, first.unit === 'Stk' ? 'Stück' : first.unit, stockLines(first.name, first.code), left);
         use(t.parts, pos);
-        if (t.rest > 0.001) missing.push({ name: first.name, code: first.code, unit: first.unit, qty: t.rest, day });
+        if (t.rest > 0.001) missing.push({ name: first.name, code: first.code, unit: first.unit, qty: t.rest, date });
       }
     }
   });
   return { left, uses, missing, unread, blind, free, linked };
 }
 const crumbs = unit => unit === 'Stk' ? 0.05 : 5;   // darunter lohnt kein Hinweis
-/* Was läuft ab, bevor der Plan es verbraucht, und was bleibt am Ende der Woche übrig? */
+/* Was läuft ab, bevor der Plan es verbraucht, und was bleibt am Ende des Plans übrig? */
 function weekCheck() {
-  const sim = simulateWeek(), end = addDays(today(), 6), order = weekOrder();
+  const sim = simulateWeek(), end = planDates().at(-1);
   const warnings = [];
   for (const item of [...S.items].sort(byUrgency)) {
     if (!item.useBy || item.useBy > end) continue;
@@ -2198,7 +2223,7 @@ function weekCheck() {
     const rest = round(item.qty - inTime);
     if (rest <= crumbs(item.unit)) continue;
     const later = list.find(u => addDays(today(), u.pos) > item.useBy);
-    warnings.push({ item, rest, used: round(inTime), later: later ? order[later.pos] : null, expired: item.useBy < today() });
+    warnings.push({ item, rest, used: round(inTime), later: later ? addDays(today(), later.pos) : null, expired: item.useBy < today() });
   }
   const groups = new Map();
   for (const item of S.items) {
@@ -2216,7 +2241,7 @@ function shoppingNeed(withFree = false) {
   for (const m of sim.missing) {
     const key = m.name + '|' + m.unit;
     const g = groups.get(key) || { name: m.name, code: m.code, unit: m.unit, qty: 0, days: new Set(), noPiece: false };
-    g.qty += m.qty; g.days.add(DAYS[m.day]); g.noPiece ||= !!m.noPiece; groups.set(key, g);
+    g.qty += m.qty; g.days.add(dayTag(m.date)); g.noPiece ||= !!m.noPiece; groups.set(key, g);
   }
   const lines = [...groups.values()].map(g => { const qty = Math.ceil(g.qty - (g.unit === 'Stk' ? 0.05 : 0.01));
     return { text: `${fmtPlain(qty)} ${g.unit} ${g.name}`, code: g.code, unit: g.unit, qty, days: [...g.days], noPiece: g.noPiece }; });
@@ -2238,8 +2263,8 @@ function appCheck() {
   }
   c.warnings.forEach(w => out.push(`${w.expired ? 'Abgelaufen' : 'Wird nicht rechtzeitig verbraucht'}: ${fmtQty(w.rest, w.item.unit)} ${w.item.name} (bis ${DAYS[weekdayIndex(w.item.useBy)]} ${fmtShort(w.item.useBy)})`));
   c.blind.forEach(b => out.push(`Ohne Rezept und ohne Mengen, die App kann nichts abziehen: ${b}`));
-  c.unread.forEach(u => out.push(`Zutat nicht erkannt: „${u.segment}“ (${DAYS[u.day]})`));
-  new Set(S.week.filter(e => !isDone(e)).map(recipeFor).filter(r => r && r.portionen > 1)).forEach(r =>
+  c.unread.forEach(u => out.push(`Zutat nicht erkannt: „${u.segment}“ (${dayTag(u.date)})`));
+  new Set(S.week.filter(e => !isDone(e) && e.date >= today()).map(recipeFor).filter(r => r && r.portionen > 1)).forEach(r =>
     out.push(`Rezept „${r.name}“ (id ${r.id}) hat portionen ${r.portionen}. Mengen gelten je 1 Portion: bitte mit gleicher id, portionen 1 und Mengen für 1 Portion neu liefern.`));
   return { problems: out, buy };
 }
@@ -2306,13 +2331,11 @@ function foodTable(withValues = true) {
   });
   return ['| Code | Name | Einheit | g je Stück | Protein je 100 g | kcal je 100 g | Packung | auch genannt |', '|---|---|---|---|---|---|---|---|', ...rows].join('\n');
 }
-/* Die Woche beginnt heute: so steht alles in zeitlicher Reihenfolge */
-const weekOrder = () => { const t = weekdayIndex(today()); return [0, 1, 2, 3, 4, 5, 6].map(i => (t + i) % 7); };
+/* ab heute, dazu Verpasstes der letzten Tage, in zeitlicher Reihenfolge */
 function planToText(week = S.week, status = false) {
-  const order = weekOrder();
-  const notes = week.some(e => e.note);
-  const rows = [...week].sort((a, b) => order.indexOf(a.day) - order.indexOf(b.day)).map(e =>
-    `| ${DAYS[e.day]} | ${mdCell(e.meal || '')} | ${mdCell(e.dish)} | ${e.protein === null ? '' : fmtPlain(e.protein)} | ${e.kcal === null ? '' : fmtPlain(e.kcal)} |${notes ? ` ${mdCell((e.note || '').replace(/\r?\n/g, '<br>'))} |` : ''}${status ? ` ${isDone(e) ? 'gegessen' : 'offen'} |` : ''}`);
+  const list = week.filter(shownMeal).sort(mealOrder), notes = list.some(e => e.note);
+  const rows = list.map(e =>
+    `| ${isoTag(e.date)} | ${mdCell(e.meal || '')} | ${mdCell(e.dish)} | ${e.protein === null ? '' : fmtPlain(e.protein)} | ${e.kcal === null ? '' : fmtPlain(e.kcal)} |${notes ? ` ${mdCell((e.note || '').replace(/\r?\n/g, '<br>'))} |` : ''}${status ? ` ${isDone(e) ? 'gegessen' : e.date < today() ? 'nicht gebucht' : 'offen'} |` : ''}`);
   return [`| Tag | Mahlzeit | Gericht | Protein (g) | kcal |${notes ? ' Zutaten |' : ''}${status ? ' Status |' : ''}`, `|---|---|---|---|---|${notes ? '---|' : ''}${status ? '---|' : ''}`, ...rows].join('\n');
 }
 const shopToText = (list = S.shopping, codes = false) => list.map(e => `- [${e.done ? 'x' : ' '}] ${e.text}${codes && e.code ? ` [${e.code}]` : ''}`).join('\n');
@@ -2324,9 +2347,9 @@ const FORMAT_GUIDE = [
   '',
   '- Rangfolge beim Planen: 1. nichts verderben lassen, 2. Vorhandenes nutzen, 3. meine Tagesziele, 4. meine Wünsche. Nicht verschwenden geht immer vor Wünschen. Passt ein Wunsch nicht, sage ehrlich warum und schlage eine Alternative vor.',
   '- Bei Neuem rechne mit üblichen Packungsgrößen und verplane die ganze Packung, oder sage, was eingefroren wird oder übrig bleibt.',
-  '- Wahr ist nur dieser Stand. Rechne ausschließlich mit der Tabelle unter „Bestand“. Was unter „Heute gegessen“ steht, ist dort schon abgezogen. Eine Mahlzeit mit Status „offen“ ist nur geplant, nicht gegessen. Ältere Stände aus diesem Chat gelten nicht mehr.',
+  '- Wahr ist nur dieser Stand. Rechne ausschließlich mit der Tabelle unter „Bestand“. Was unter „Heute gegessen“ steht, ist dort schon abgezogen. Eine Mahlzeit mit Status „offen“ ist nur geplant, nicht gegessen. „nicht gebucht“ heißt: Der Tag ist vorbei und unklar, ob gegessen; solche Zeilen übernimmst du nicht. Ältere Stände aus diesem Chat gelten nicht mehr.',
   '- Widerspricht mein Auftrag dem Stand (z. B. ich habe etwas anderes gegessen), gilt mein Auftrag. Dann gibst du zusätzlich den korrigierten Bestand zurück (Block F).',
-  '- Plane ab heute höchstens 7 Tage, jeden Wochentag nur einmal. Mahlzeiten von heute mit Status „gegessen“ planst du nicht neu, die App behält sie. Was heute ausfällt, lässt du weg.',
+  '- Jede Planzeile hat Wochentag und Datum. Plane 7 volle Tage ab heute, oder ab morgen, wenn heute schon alles gegessen ist, außer mein Auftrag nennt etwas anderes, höchstens 14 Tage voraus. Nie vergangene Tage. Mahlzeiten von heute mit Status „gegessen“ planst du nicht neu, die App behält sie. Was heute ausfällt, lässt du weg.',
   '- Rechne vor dem Antworten je Lebensmittel nach: Bedarf aller geplanten Mahlzeiten höchstens so groß wie Bestand plus Einkaufsliste.',
   '- Behebe, was unter „App-Prüfung“ steht. Zeilen mit „Einkauf:“ sind in Ordnung, sie stehen schon auf der Liste.',
   '- Jede Mahlzeit hat ein Rezept, aus dem Rezeptbuch oder neu. „Gericht“ im Plan ist der Rezeptname, Zeichen für Zeichen.',
@@ -2334,6 +2357,7 @@ const FORMAT_GUIDE = [
   '- Jedes Lebensmittel hat einen festen Code, siehe „Zutatenliste“. Über diesen Code zieht die App ab. Gib in Rezepten, Einkaufsliste und Bestand immer Code und Namen zusammen an, beides genau wie in der Zutatenliste. Einheiten nur g, ml oder Stück.',
   '- Steht ein Lebensmittel nicht in der Zutatenliste (prüfe auch andere Schreibweisen), lege es an: neuer Code aus Buchstabe, Ziffer 2 bis 9, Buchstabe (ohne i, l, o), der noch nicht vorkommt, und eine Zeile im Block B. Erfinde nie einen zweiten Code für etwas, das schon da ist.',
   '- Antworte mit diesen Blöcken in dieser Reihenfolge, unnötige weglassen, keine weiteren Tabellen.',
+  '- Ich kopiere deine ganze Antwort zurück in die App. Änderst du nach einer Rückfrage etwas, gib die Blöcke wieder vollständig aus (den ganzen Wochenplan, die ganze Einkaufsliste, alle noch nicht eingelesenen Rezepte und neuen Zutaten), nie nur die Änderung.',
   '',
   '- A) Überschrift „## Hinweise“: kurz, was du geändert hast und was fehlt. Nur Sätze oder Aufzählung.',
   '- B) Überschrift „## Neue Zutaten“, nur für neue Lebensmittel, mit Nährwerten und üblicher Packung:',
@@ -2348,17 +2372,17 @@ const FORMAT_GUIDE = [
   '- D) Überschrift „## Wochenplan“ mit genau dieser Tabelle. Sie ersetzt den ganzen Plan, also alle geplanten Mahlzeiten aufführen.',
   '| Tag | Mahlzeit | Gericht | Protein (g) | kcal | Zutaten |',
   '|---|---|---|---|---|---|',
-  '| Fr | Abend | Beispielgericht | 40 | 520 | Danach auftauen: 150 g Hähnchenbrust |',
-  '- Tag ist Mo, Di, Mi, Do, Fr, Sa oder So. Mahlzeit ist Frühstück, Mittag, Abend oder Snack.',
+  '| {morgen} | Abend | Beispielgericht | 40 | 520 | Danach auftauen: 150 g Hähnchenbrust |',
+  '- Tag ist Wochentag (Mo bis So) mit Datum, wie „{morgen}“. Mahlzeit ist Frühstück, Mittag, Abend oder Snack.',
   '- Die Spalte „Zutaten“ bleibt bei Rezepten leer. Erlaubt sind nur Zusatzzeilen, getrennt mit <br>: „Danach auftauen: 150 g Hähnchenbrust, 1 Stück Hüftsteaks“ (bei der letzten Mahlzeit am Tag davor), „Danach ansetzen: Overnight Oats“, „Hinweis: …“.',
   '- E) Überschrift „## Einkaufsliste“, je Lebensmittel eine Zeile mit Menge, Name und Code, wie „- [ ] 500 g Beispielware [z9z]“. Ersetzt die Liste.',
   '- F) Überschrift „## Bestand“, nur wenn mein Auftrag zeigt, dass der Bestand nicht stimmt: die komplette Tabelle mit allen 8 Spalten, jede Zeile einzeln, Datum als TT.MM.JJJJ, „–“ wenn nicht geöffnet. Fehlende Zeilen gelten als weg.'
 ];
-const DEFAULT_TASK = 'Plane meine Woche ab heute neu. Rechne nur mit dem, was laut Bestand wirklich da ist.';
+const DEFAULT_TASK = 'Plane die nächsten 7 Tage neu. Rechne nur mit dem, was laut Bestand wirklich da ist.';
 
 function buildExport(opts = S.settings.exportOpts, task = '') {
-  const ahead = [1, 2, 3, 4, 5, 6].map(n => addDays(today(), n)).map(d => `${DAYS[weekdayIndex(d)]} ${fmtShort(d)}`).join(', ');
-  const out = [`# Mein Vorrat (Stand ${DAYS[weekdayIndex(today())]}, ${fmtDate(today())})`, `Mealz-Format 3. Heute ist ${DAYS[weekdayIndex(today())]} ${fmtDate(today())}, danach: ${ahead}`,
+  const ahead = Array.from({ length: 14 }, (x, n) => isoTag(addDays(today(), n + 1))).join(', ');
+  const out = [`# Mein Vorrat (Stand ${DAYS[weekdayIndex(today())]}, ${fmtDate(today())})`, `Mealz-Format 4. Heute ist ${DAYS[weekdayIndex(today())]} ${fmtDate(today())}, danach: ${ahead}`,
     '', '## Mein Auftrag', String(task).trim().replace(/^#+\s*/gm, '') || DEFAULT_TASK, '', '## Bald aufbrauchen'];
   const soon = soonItems();
   if (!soon.length) out.push('- nichts Dringendes');
@@ -2381,13 +2405,13 @@ function buildExport(opts = S.settings.exportOpts, task = '') {
     out.push('', '## Geschmack', `- Mag ich: ${t.likes.join(', ') || '–'}`, `- Mag ich nicht: ${t.dislikes.join(', ') || '–'}`);
     if (t.notes.trim()) out.push(`- Notizen: ${t.notes.trim().replace(/\s*\n\s*/g, ' / ').replace(/\|/g, '/')}`);
   }
-  if (opts.plan && S.week.length) {
+  if (opts.plan && S.week.some(shownMeal)) {
     const check = appCheck(), lines = [...check.problems, ...check.buy.map(b => `Einkauf: ${b}`)];
     out.push('', '## Wochenplan', planToText(S.week, true), '', '## App-Prüfung der offenen Mahlzeiten', ...(lines.length ? lines.map(p => `- ${p}`) : ['- Alles mit dem Bestand gedeckt.']));
   }
   if (opts.shop && S.shopping.length) out.push('', '## Einkaufsliste', shopToText(S.shopping, true));
   if (opts.rezepte !== false && S.rezepte.length) out.push('', '## Rezeptbuch', ...sortedRecipes().map(recipeLine));
-  if (opts.guide) out.push('', '## So antwortest du mir (Mealz-Format 3)', ...FORMAT_GUIDE);
+  if (opts.guide) out.push('', '## So antwortest du mir (Mealz-Format 4)', ...FORMAT_GUIDE.map(l => l.replaceAll('{morgen}', isoTag(addDays(today(), 1)))));
   return out.join('\n') + '\n';
 }
 
@@ -2431,18 +2455,36 @@ function parseDay(text) {
   const d = parseDate(s);
   return d ? weekdayIndex(d) : null;
 }
+/* ein ausgeschriebenes Datum wie "08.12." oder "2026-12-08" */
+const dateIn = text => { const m = String(text || '').match(/\d{4}-\d{2}-\d{2}|\d{1,2}\.\s?\d{1,2}\.(?:\s?(?:\d{4}|\d{2})(?!\d))?/); return m ? parseDate(m[0]) : null; };
+/* Datum je Planzeile: das genannte, sonst der nächste solche Wochentag */
+function datePlan(plan, warnings) {
+  const t = today();
+  let prev = null;
+  return plan.map(e => {
+    let date = e.date;
+    if (date && weekdayIndex(date) !== e.day) warnings.push(`„${DAYS[e.day]} ${fmtShort(date)}“ passt nicht zusammen, es gilt das Datum (${DAYS_LONG[weekdayIndex(date)]}).`);
+    if (!date) {
+      date = nextDay(e.day);
+      /* steht der heutige Wochentag am Ende einer Liste, ist nächste Woche gemeint */
+      if (date === t && prev && diffDays(prev, t) >= 4) date = addDays(t, 7);
+    }
+    prev = date;
+    return { ...e, date, day: weekdayIndex(date) };
+  });
+}
 const stripMd = s => String(s || '').replace(/\*\*|__|`/g, '').trim();
 const numIn = s => { const m = stripMd(s).match(/\d[\d.,]*/); return m ? parseNum(m[0]) : null; };
 
 const MEAL_RE = /^(frühstück|fruehstueck|mittagessen|mittag|abendessen|abendbrot|abend|snack|omad|mahlzeit(?:\s*\d)?|dessert)\b\s*[:\-–]?\s*/i;
-function parsePlanLine(line, currentDay) {
+function parsePlanLine(line, currentDay, currentDate = null) {
   let s = stripMd(line).replace(/^[-*•]\s*/, '');
-  let day = currentDay;
+  let day = currentDay, date = currentDate;
   const dm = s.match(/^(montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|mo|di|mi|do|fr|sa|so)\b\.?\s*(?:\([^)]*\)\s*|,?\s*\d{1,2}\.\d{1,2}\.(?:\d{2,4})?\s*)?[:\-–]?\s*/i);
-  if (dm) { day = parseDay(dm[1]); s = s.slice(dm[0].length); }
-  if (day === null || !s) return { day, entry: null };
+  if (dm) { day = parseDay(dm[1]); date = dateIn(dm[0]); s = s.slice(dm[0].length); }
+  if (day === null || !s) return { day, date, entry: null };
   /* Fließtext wie "Guten Appetit!" nicht als Gericht übernehmen */
-  if (!dm && !/^\s*[-*•]/.test(line) && !MEAL_RE.test(s)) return { day, entry: null };
+  if (!dm && !/^\s*[-*•]/.test(line) && !MEAL_RE.test(s)) return { day, date, entry: null };
   let meal = '';
   const mm = s.match(MEAL_RE);
   if (mm) { meal = mm[1].charAt(0).toUpperCase() + mm[1].slice(1); s = s.slice(mm[0].length); }
@@ -2450,14 +2492,14 @@ function parsePlanLine(line, currentDay) {
   s = s.replace(/(\d[\d.,]*)\s*g\s*(protein|eiweiß|eiweiss|p\b)/i, (m, n) => { protein = parseNum(n); return ''; });
   s = s.replace(/(\d[\d.,]*)\s*kcal/i, (m, n) => { kcal = parseNum(n); return ''; });
   s = s.replace(/\(\s*[,;/·|]*\s*\)/g, '').replace(/[\s,;·(\-–]+$/, '').trim();
-  return { day, entry: s ? { day, meal, dish: s, protein, kcal } : null };
+  return { day, date, entry: s ? { day, ...(date ? { date } : {}), meal, dish: s, protein, kcal } : null };
 }
 
 /* mode: 'auto' (Claude-Antwort), 'plan' oder 'shop' (nur dieser Teil) */
 function parseClaude(text, mode = 'auto') {
   const lines = String(text || '').replace(/\r/g, '').replace(/[\u00a0\u202f]/g, ' ').split('\n');
   const tables = [], shop = [], planLines = [], warnings = [], foods = [];
-  let cur = null, title = '', section = mode === 'auto' ? '' : mode, planDay = null, partial = false, json = false;
+  let cur = null, title = '', section = mode === 'auto' ? '' : mode, planDay = null, planDate = null, partial = false, json = false;
   for (const raw of lines) {
     const l = raw.trim().replace(/^>\s*/, '');
     if (!l) continue;
@@ -2474,9 +2516,9 @@ function parseClaude(text, mode = 'auto') {
         : /so antwortest/.test(low) ? 'skip' : /bestand|vorrat|kühl|eisfach|bald|rezept|zutat|geschmack|tagesziel|nährwert|hinweis|zubereitung/.test(low) ? 'other' : null;
       cur = null;
       const dayHead = section === 'plan' && kind !== 'skip' ? parseDay(t) : null;   // "So antwortest du mir" ist kein Sonntag
-      if (dayHead !== null) { planDay = dayHead; continue; }
-      if (kind) { section = mode === 'auto' ? kind : mode; title = t; planDay = null; }
-      else if (hm) { section = mode === 'auto' ? '' : mode; title = t; planDay = null; }
+      if (dayHead !== null) { planDay = dayHead; planDate = dateIn(t); continue; }
+      if (kind) { section = mode === 'auto' ? kind : mode; title = t; planDay = planDate = null; }
+      else if (hm) { section = mode === 'auto' ? '' : mode; title = t; planDay = planDate = null; }
       continue;
     }
     if (section === 'skip') continue;
@@ -2497,8 +2539,8 @@ function parseClaude(text, mode = 'auto') {
       const item = stripMd(l).replace(/^([-*•]|\d+[.)])\s*/, '');
       if (item && (mode === 'shop' || /^([-*•]|\d+[.)])\s/.test(l))) shop.push({ text: item, done: false });
     } else if (section === 'plan') {
-      const r = parsePlanLine(l, planDay);
-      planDay = r.day;
+      const r = parsePlanLine(l, planDay, planDate);
+      planDay = r.day; planDate = r.date;
       if (r.entry) planLines.push(r.entry);
     }
   }
@@ -2509,7 +2551,7 @@ function parseClaude(text, mode = 'auto') {
     if (!t.keys) {
       const fits = t.rows.filter(c => c.length >= 4 && parseLoc(c[3]));
       if (!fits.length) {
-        if (mode === 'plan') t.rows.forEach(c => { const r = parsePlanLine(c.filter(Boolean).join(': '), planDay); planDay = r.day; if (r.entry) plan.push(r.entry); });
+        if (mode === 'plan') t.rows.forEach(c => { const r = parsePlanLine(c.filter(Boolean).join(': '), planDay, planDate); planDay = r.day; planDate = r.date; if (r.entry) plan.push(r.entry); });
         continue;
       }
       t.keys = ['name', 'qty', 'unit', 'loc', 'bought', 'useBy', 'opened'];
@@ -2523,15 +2565,15 @@ function parseClaude(text, mode = 'auto') {
       continue;
     }
     if (has('dish') || (has('day') && has('meal'))) {
-      let day = null;
+      let day = null, date = null;
       for (const cells of t.rows) {
         const get = k => { const i = t.keys.indexOf(k); return i >= 0 ? cells[i] : undefined; };
         const d = parseDay(get('day'));
-        if (d !== null) day = d;
+        if (d !== null) { day = d; date = dateIn(get('day')); }
         else if (stripMd(get('day')).replace(/[-–—"″]/g, '')) continue;   // z. B. eine Summenzeile
         let dish = stripMd(get('dish') ?? get('meal'));
         if (day === null || !dish || /^[-–—.…]+$/.test(dish)) continue;
-        plan.push({ day, meal: has('dish') ? stripMd(get('meal')).replace(/^[-–—]$/, '') : '', dish, protein: numIn(get('protein')), kcal: numIn(get('kcal')), note: stripMd(get('note')).replace(/<br\s*\/?>/gi, '\n').replace(/^[-–—]$/, '') });
+        plan.push({ day, ...(date ? { date } : {}), meal: has('dish') ? stripMd(get('meal')).replace(/^[-–—]$/, '') : '', dish, protein: numIn(get('protein')), kcal: numIn(get('kcal')), note: stripMd(get('note')).replace(/<br\s*\/?>/gi, '\n').replace(/^[-–—]$/, '') });
       }
       continue;
     }
@@ -2589,7 +2631,7 @@ function parseClaude(text, mode = 'auto') {
   /* "[a8d]" hinter einem Einkauf gehört ins Feld "code", nicht in den Text */
   const tagged = shop.map(e => { const m = e.text.match(CODE_TAG), code = m ? asCode(m[1]) : '';
     return code ? { text: e.text.replace(CODE_TAG, ' ').replace(/\s+/g, ' ').trim(), done: e.done, code } : e; });
-  return { rows, plan, shop: tagged, foods, warnings, partial, hasTable: strict.length + loose.length > 0 };
+  return { rows, plan: datePlan(plan, warnings), shop: tagged, foods, warnings, partial, hasTable: strict.length + loose.length > 0 };
 }
 
 function applyRecord(item, rec) {
@@ -2677,14 +2719,14 @@ function applyDiff({ added, changed, removedIds }) {
   changed.forEach(c => { const idx = S.items.findIndex(i => i.id === c.item.id); if (idx >= 0) S.items[idx] = clone(c.after); });
   added.forEach(i => S.items.push(clone(i)));
 }
-/* Was heute gegessen und abgehakt ist, übersteht das Ersetzen des Plans, mit seinen Buchungen */
+/* Beim Ersetzen bleiben die letzten Tage und das heute Gegessene stehen, mit ihren Buchungen. Vergangenes aus dem neuen Plan zählt nicht. */
 const mealSlot = meal => /fr(ü|ue)h/i.test(meal) ? 0 : /mittag/i.test(meal) ? 1 : /abend/i.test(meal) ? 3 : 2;
 function keepEaten(list, old) {
-  const t = today(), d = weekdayIndex(t);
-  const eaten = old.filter(o => o.day === d && o.done === t);
-  if (!eaten.length) return list;
-  const taken = e => e.day === d && eaten.some(o => mealSlot(o.meal) === mealSlot(e.meal) && (mealSlot(e.meal) !== 2 || normName(o.dish) === normName(e.dish)));
-  return [...eaten, ...list.filter(e => !taken(e))].sort((a, b) => a.day - b.day || mealSlot(a.meal) - mealSlot(b.meal));
+  const t = today();
+  const past = old.filter(o => o.date < t && diffDays(t, o.date) <= PAST_DAYS);
+  const eaten = old.filter(o => o.date === t && o.done === t);
+  const taken = e => e.date === t && eaten.some(o => mealSlot(o.meal) === mealSlot(e.meal) && (mealSlot(e.meal) !== 2 || normName(o.dish) === normName(e.dish)));
+  return [...past, ...eaten, ...list.filter(e => e.date >= t && !taken(e))].sort(mealOrder);
 }
 /* Prüft Codes und Namen einer Antwort gegen die Zutatenliste, ohne etwas zu ändern. Die App hat das letzte Wort:
    vergebene Codes werden ersetzt, bekannte Lebensmittel behalten ihren. "choices" sagt, was dasselbe ist. */
@@ -2767,7 +2809,7 @@ function afterAnswer(answer, fn) {
   finally { S = prev; }
 }
 const checkAnswer = answer => afterAnswer(answer, appCheck);
-const planKey = list =>JSON.stringify([...list].sort((a, b) => a.day - b.day).map(e => [e.day, e.meal || '', e.dish, e.protein, e.kcal, (e.note || '').replace(/\s+/g, ' ').trim()]));
+const planKey = list => JSON.stringify(list.filter(shownMeal).sort(mealOrder).map(e => [e.date, e.meal || '', e.dish, e.protein, e.kcal, (e.note || '').replace(/\s+/g, ' ').trim()]));
 const shopKey = list => JSON.stringify(list.map(e => [e.text, !!e.done]));
 
 /* ---------- Daten prüfen und laden ---------- */
@@ -2801,8 +2843,9 @@ function normalizeState(raw) {
     }));
   } finally { S = prev; }
   const optNum = v => v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
-  base.week = (Array.isArray(raw.week) ? raw.week : []).filter(e => e && e.dish && e.day >= 0 && e.day <= 6).map(e => ({
-    id: safeId(e.id), day: Math.floor(e.day), meal: String(e.meal || ''), dish: String(e.dish), protein: optNum(e.protein), kcal: optNum(e.kcal), note: String(e.note || '').slice(0, 2000), sample: !!e.sample,
+  base.week = (Array.isArray(raw.week) ? raw.week : []).filter(e => e && e.dish && (isDate(e.date) || (e.day >= 0 && e.day <= 6)))
+    .map(e => ({ ...e, date: isDate(e.date) ? e.date : oldDate(Math.floor(e.day), e.done) })).map(e => ({
+    id: safeId(e.id), date: e.date, day: weekdayIndex(e.date), meal: String(e.meal || ''), dish: String(e.dish), protein: optNum(e.protein), kcal: optNum(e.kcal), note: String(e.note || '').slice(0, 2000), sample: !!e.sample,
     ...(isDate(e.done) ? { done: e.done } : {}),
     ...(Array.isArray(e.booked) ? { booked: e.booked.map(String).slice(0, 80) } : {}),
     ...(e.noStock ? { noStock: true } : {}),
@@ -2843,11 +2886,10 @@ function addSampleData() {
   item('Basmatireis', 850, 'g', 'vorrat', -30, 150, { start: 1000 });
   item('Passierte Tomaten', 2, 'Stk', 'vorrat', -30, 400, { pieceG: 500, protein: 1.5, kcal: 30 });
   item('Bananen', 4, 'Stk', 'vorrat', -2, 4, { pieceG: 120, protein: 1.1, kcal: 90 });
-  const plan = (day, dish, protein, kcal) => S.week.push({ id: uid(), day, meal: 'OMAD', dish, protein, kcal, sample: true });
-  const w = weekdayIndex(t);
-  plan(w, 'Hähnchen mit Kartoffeln und Salat, Skyr danach', 205, 1950);
-  plan((w + 1) % 7, 'Rindersteak mit Ofenkartoffeln und Gurkensalat', 190, 2050);
-  plan((w + 2) % 7, 'Lachs mit Reis und Brokkoli, Quarkbowl', 180, 2100);
+  const plan = (n, dish, protein, kcal) => S.week.push({ id: uid(), date: d(n), day: weekdayIndex(d(n)), meal: 'OMAD', dish, protein, kcal, sample: true });
+  plan(0, 'Hähnchen mit Kartoffeln und Salat, Skyr danach', 205, 1950);
+  plan(1, 'Rindersteak mit Ofenkartoffeln und Gurkensalat', 190, 2050);
+  plan(2, 'Lachs mit Reis und Brokkoli, Quarkbowl', 180, 2100);
   ['1 kg Hähnchenbrust', '10 Eier', '2x500 g Skyr', '1 Eisbergsalat'].forEach(text => S.shopping.push({ id: uid(), text, done: false, sample: true }));
 }
 const hasSample = () => S.items.some(i => i.sample) || S.week.some(e => e.sample) || S.shopping.some(e => e.sample);
@@ -2943,7 +2985,7 @@ const ui = {
   quick: { sel: 0, results: [], picked: null },
   bulk: { rows: [], overrides: new Map(), fromShop: [] },
   einkaufMode: 'single', imp: null, leftOpen: false,
-  openMeal: null, mealPortions: {}, stepsDone: new Set(), task: '', problems: null, choices: {}
+  openMeal: null, mealPortions: {}, stepsDone: new Set(), task: '', problems: null, choices: {}, showMissed: false
 };
 
 /* ---------- Effekte ---------- */
@@ -3524,7 +3566,7 @@ UPDATE.bestand = el => {
   const t = dayTotals(), soon = soonItems(), expired = soon.filter(i => status(i).expired).length;
   $('#b-summary', el).innerHTML = ring('protein', t.p, S.settings.proteinGoal, 'Protein', 'g', 'protein') + ring('kcal', t.k, S.settings.kcalGoal, 'Energie', 'kcal', 'energy') +
     `<div class="card stat warn ${expired ? 'lvl-red' : soon.length ? 'lvl-yellow' : 'lvl-green'}"><span class="stat-ic">${icon(soon.length ? 'clock' : 'check')}</span><div><p class="stat-label">Bald aufbrauchen</p><p class="stat-num"><b data-count="${soon.length}" data-key="soon">${soon.length}</b><span>Artikel</span></p><p class="stat-sub">${expired ? `${expired} davon über dem Datum` : soon.length ? 'nichts davon abgelaufen' : 'alles frisch'}</p></div></div>`;
-  $('#b-prep', el).innerHTML = prepBox(prepTasks(weekdayIndex(today())), 'Heute vorbereiten', 'card pad prep-today');
+  $('#b-prep', el).innerHTML = prepBox(prepTasks(today()), 'Heute vorbereiten', 'card pad prep-today');
   $('#b-soon', el).innerHTML = soon.length ? `<section class="soon"><h2>Bald aufbrauchen</h2><div class="soon-row">${soon.map(i => {
     const st = status(i);
     return `<div class="card soon-card lvl-${st.level}">
@@ -3848,18 +3890,25 @@ MOUNT.woche = el => {
 UPDATE.woche = el => {
   const grid = $('#w-grid', el);
   grid.classList.toggle('enter', ui.enter);
-  grid.innerHTML = weekOrder().map((d, pos) => {
-    const name = DAYS_LONG[d];
-    const list = S.week.filter(e => e.day === d);
+  const card = (d, pos) => {
+    const name = DAYS_LONG[weekdayIndex(d)], past = d < today();
+    const list = S.week.filter(e => e.date === d && (!past || missedMeal(e))).sort(mealOrder);
     const p = list.reduce((a, e) => a + (e.protein || 0), 0), k = list.reduce((a, e) => a + (e.kcal || 0), 0);
-    return `<section class="card day ${pos === 0 ? 'today' : ''}${list.some(e => e.id === ui.openMeal) ? ' open' : ''}" style="--i:${pos}">
-      <header><div><h3>${name}</h3><small>${pos === 0 ? 'heute' : fmtShort(addDays(today(), pos))}</small></div>
-        <button type="button" class="act" data-act="plan-add" data-day="${d}" aria-label="Mahlzeit am ${name} hinzufügen">${icon('plus')}</button></header>
+    return `<section class="card day ${d === today() ? 'today' : past ? 'past' : ''}${list.some(e => e.id === ui.openMeal) ? ' open' : ''}" style="--i:${pos}">
+      <header><div><h3>${name}</h3><small>${d === today() ? 'heute' : past ? `${fmtShort(d)} · nicht gebucht` : fmtShort(d)}</small></div>
+        ${past ? '' : `<button type="button" class="act" data-act="plan-add" data-date="${d}" aria-label="Mahlzeit am ${name} hinzufügen">${icon('plus')}</button>`}</header>
       ${list.map(mealTile).join('') || '<p class="muted free">noch frei</p>'}
-      ${prepBox(prepTasks(d), 'Vorbereiten')}
+      ${past ? '' : prepBox(prepTasks(d), 'Vorbereiten')}
       ${list.length ? `<footer><div class="bar"><i data-bar="${Math.min(100, p / (S.settings.proteinGoal || 1) * 100)}" data-key="day-${d}"></i></div><small>${fmtNum(p, 0)} g Protein · ${fmtNum(k, 0)} kcal</small></footer>` : ''}
     </section>`;
-  }).join('');
+  };
+  /* Vergangenes ohne Buchung eingeklappt, damit heute oben bleibt */
+  const days = planDates(), past = days.filter(d => d < today()), missed = S.week.filter(missedMeal);
+  const showMissed = ui.showMissed || missed.some(e => e.id === ui.openMeal);
+  grid.innerHTML = (past.length ? `<details class="missed" ${showMissed ? 'open' : ''}><summary>${icon('clock')}<span>${missed.length === 1 ? '1 Mahlzeit' : `${missed.length} Mahlzeiten`} nicht gebucht</span>${icon('chevron')}</summary><div class="week">${past.map(card).join('')}</div></details>` : '')
+    + days.filter(d => d >= today()).map(card).join('');
+  const box = $('.missed', grid);
+  if (box) box.ontoggle = () => { ui.showMissed = box.open; };
   renderWeekCheck($('#w-check', el));
   renderRecipeList(el);
   $$('[data-assign]', grid).forEach(s => s.onchange = () => { if (s.value) assignFromTile(s.dataset.assign, s.value); });
@@ -3880,7 +3929,7 @@ function mealTile(e) {
   const values = [e.protein !== null ? `${fmtNum(e.protein, 0)} g P` : null, e.kcal !== null ? `${fmtNum(e.kcal, 0)} kcal` : null].filter(Boolean).join(' · ');
   const mark = !done ? '' : `<small class="done-mark">${icon(debt ? 'clock' : 'check')} ${debt ? `abgehakt ${fmtShort(e.done)}, aber nichts abgezogen` : e.noStock ? `abgehakt ${fmtShort(e.done)} ohne Abzug` : `gegessen ${fmtShort(e.done)} · abgezogen`}</small>`;
   /* zugeklappt reicht ein Tipp: heute "Gegessen", bei alten Haken ohne Buchung das Nachholen */
-  const quick = open ? '' : debt ? eatButton(e, 'Jetzt vom Bestand abziehen') : !done && e.day === weekdayIndex(today()) ? eatButton(e, 'Gegessen') : '';
+  const quick = open ? '' : debt ? eatButton(e, 'Jetzt vom Bestand abziehen') : !done && e.date <= today() ? eatButton(e, 'Gegessen') : '';
   const text = open ? '' : tileNote(e.note);
   return `<div class="mealbox${open ? ' open' : ''}" data-meal="${e.id}"><button type="button" class="meal${debt ? ' debt' : done ? ' done' : ''}" data-act="meal-toggle" data-id="${e.id}" aria-expanded="${open}">${e.meal ? `<em>${esc(e.meal)}</em>` : ''}<span>${esc(e.dish)}</span>${text ? `<span class="ing">${esc(text)}</span>` : ''}
     <small>${values}</small>${mark}<small class="rz-mark">${r ? `${icon('book')} Rezept${recipeTotals(r).missing.length ? ' · Nährwerte unvollständig' : ''}` : 'Details'}${icon('chevron')}</small></button>${quick}${open ? mealPanel(e) : ''}</div>`;
@@ -4001,7 +4050,7 @@ function renderWeekCheck(box) {
   box.hidden = !S.week.length;
   if (box.hidden) { box.innerHTML = ''; return; }
   const warn = w => {
-    const day = w.later === null ? null : DAYS_LONG[w.later];
+    const day = w.later === null ? null : DAYS_LONG[weekdayIndex(w.later)] + (diffDays(w.later, today()) < 7 ? '' : ` ${fmtShort(w.later)}`);
     const why = w.expired ? `Datum abgelaufen (${fmtShort(w.item.useBy)}), ${day ? `noch für ${day} eingeplant` : 'nicht eingeplant'}`
       : day ? `erst für ${day} eingeplant, das ist zu spät` : w.used > 0 ? 'nur zum Teil eingeplant' : 'nicht eingeplant';
     const part = w.rest < w.item.qty ? `${fmtQty(w.rest, w.item.unit)} von ${fmtQty(w.item.qty, w.item.unit)}` : fmtQty(w.rest, w.item.unit);
@@ -4009,7 +4058,7 @@ function renderWeekCheck(box) {
   };
   const notes = [
     c.free ? `${c.free === 1 ? '1 Mahlzeit hat' : `${c.free} Mahlzeiten haben`} kein Rezept: deren Mengen sind aus dem Zutatentext gelesen, also ungefähr.` : '',
-    c.unread.length ? 'Nicht im Bestand oder nicht zugeordnet: ' + c.unread.map(u => `${u.segment} (${DAYS[u.day]})`).join(', ') + '.' : '',
+    c.unread.length ? 'Nicht im Bestand oder nicht zugeordnet: ' + c.unread.map(u => `${u.segment} (${dayTag(u.date)})`).join(', ') + '.' : '',
     c.blind.length ? `Ohne Mengenangabe, deshalb nicht mitgerechnet: ${c.blind.join(', ')}.` : ''
   ].filter(Boolean);
   box.innerHTML = `<div class="section-head"><h2>Ablauf-Check <em>bis ${DAYS[weekdayIndex(c.end)]} ${fmtShort(c.end)}</em></h2></div>
@@ -4024,7 +4073,7 @@ function renderWeekCheck(box) {
 function openNeedDialog() {
   let withFree = false;
   openDialog('Einkaufsliste aus Rezepten', `<div class="need">
-    <p class="dlg-text">Bedarf der offenen Mahlzeiten mit Rezept in den nächsten 7 Tagen, minus Bestand.</p>
+    <p class="dlg-text">Bedarf der offenen Mahlzeiten mit Rezept ab heute bis zum Ende des Plans, minus Bestand.</p>
     <label class="diff-row cook-eat"><input type="checkbox" data-free><i>${icon('check')}</i><span><b>Mahlzeiten ohne Rezept mitrechnen</b><small>Mengen aus dem Zutatentext, also ungefähr.</small></span></label>
     <div data-out></div>
     <div class="dlg-actions"><button type="button" class="btn ghost" data-copy>${icon('copy')} Kopieren</button><button type="button" class="btn primary big" data-apply>${icon('check')} Auf die Liste</button></div></div>`, d => {
@@ -4043,7 +4092,7 @@ function openNeedDialog() {
       ].filter(Boolean);
       $('[data-out]', d).innerHTML = `${need.lines.length ? need.lines.map(l => row(l.text, `für ${l.days.join(', ')}${l.noPiece ? ' · Bestand nicht umrechenbar, Gramm je Stück fehlen' : ''}`, true)).join('')
           : `<div class="note ok">${icon('check')} <span>Für ${need.linked || withFree ? 'die geplanten Mahlzeiten' : 'Rezepte'} fehlt nichts.</span></div>`}
-        ${need.unread.length ? `<h3>Nicht im Bestand oder nicht zugeordnet, bitte prüfen</h3>${need.unread.map(u => row(u.segment, `für ${DAYS[u.day]}`, false)).join('')}` : ''}
+        ${need.unread.length ? `<h3>Nicht im Bestand oder nicht zugeordnet, bitte prüfen</h3>${need.unread.map(u => row(u.segment, `für ${dayTag(u.date)}`, false)).join('')}` : ''}
         ${notes.map(n => `<p class="check-note">${esc(n)}</p>`).join('')}`;
       $$('[data-line]', d).forEach(c => c.onchange = buttons);
       buttons();
@@ -4062,10 +4111,11 @@ function openNeedDialog() {
     draw();
   }, { wide: true });
 }
-function planDialog(day, entry) {
+function planDialog(date, entry) {
   const preset = entry ? cookPreset(entry) : null;
+  const dates = [...new Set([date, ...Array.from({ length: 15 }, (x, i) => addDays(today(), i))])].sort();
   openDialog(entry ? 'Mahlzeit bearbeiten' : 'Mahlzeit eintragen', `<form class="item-form">
-    <label class="field"><span>Tag</span><select name="day">${DAYS_LONG.map((n, i) => `<option value="${i}" ${i === day ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+    <label class="field"><span>Tag</span><select name="date">${dates.map(d => `<option value="${d}" ${d === date ? 'selected' : ''}>${DAYS_LONG[weekdayIndex(d)]} ${fmtShort(d)}${d === today() ? ' · heute' : ''}</option>`).join('')}</select></label>
     <label class="field"><span>Mahlzeit</span><input name="meal" value="${esc(entry ? entry.meal : 'OMAD')}"></label>
     <div class="field wide"><span>Gericht</span><input name="dish" required value="${esc(entry?.dish || '')}" placeholder="z. B. Steak mit Kartoffeln und Salat" aria-label="Gericht" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="pl-ac"><div class="ac-list" id="pl-ac" role="listbox" hidden></div></div>
     <div class="rz-link wide" data-link hidden></div>
@@ -4090,10 +4140,10 @@ function planDialog(day, entry) {
     form.onsubmit = e => {
       e.preventDefault();
       if (!val('dish')) { shake(form.elements.namedItem('dish')); return; }
-      const data = { day: Number(val('day')), meal: val('meal'), dish: val('dish'), protein: parseNum(val('protein')), kcal: parseNum(val('kcal')), note: val('note'), sample: false };
+      const data = { date: val('date'), day: weekdayIndex(val('date')), meal: val('meal'), dish: val('dish'), protein: parseNum(val('protein')), kcal: parseNum(val('kcal')), note: val('note'), sample: false };
       const { id: rezeptId, portions } = link();
       /* an einem anderen Gericht oder Tag ist es eine neue Mahlzeit: der Haken gilt dort nicht */
-      const moved = !!entry && (normName(data.dish) !== normName(entry.dish) || data.day !== entry.day);
+      const moved = !!entry && (normName(data.dish) !== normName(entry.dish) || data.date !== entry.date);
       mutate(() => {
         let target;
         if (entry) target = Object.assign(S.week.find(x => x.id === entry.id), data);
@@ -4193,21 +4243,21 @@ function recipeLink(form, entry) {
 function pasteDialog(kind) {
   const isPlan = kind === 'plan';
   const title = isPlan ? 'Wochenplan einfügen' : 'Einkaufsliste einfügen';
-  const ph = isPlan ? '| Tag | Mahlzeit | Gericht | Protein (g) | kcal |\n| Mo | OMAD | Hähnchen mit Reis | 190 | 2000 |\n\noder: Di: Steak mit Kartoffeln (180 g Protein, 2100 kcal)' : '- [ ] 1 kg Hähnchenbrust\n- [ ] 10 Eier\nSkyr';
+  const ph = isPlan ? `| Tag | Mahlzeit | Gericht | Protein (g) | kcal |\n| ${isoTag(addDays(today(), 1))} | Abend | Hähnchen mit Reis | 60 | 700 |\n\noder: Di: Steak mit Kartoffeln (60 g Protein, 700 kcal)` : '- [ ] 1 kg Hähnchenbrust\n- [ ] 10 Eier\nSkyr';
   openDialog(title, `<textarea class="mono" rows="10" placeholder="${esc(ph)}"></textarea><p class="hint" data-info>Noch nichts erkannt.</p>
     <div class="dlg-actions"><button type="button" class="btn ghost" data-clip>${icon('paste')} Aus Zwischenablage</button><button type="button" class="btn" data-add disabled>Anhängen</button><button type="button" class="btn primary" data-replace disabled>Ersetzen</button></div>`, d => {
     const ta = $('textarea', d);
     let found = [];
     const check = () => {
       const r = parseClaude(ta.value, kind);
-      found = isPlan ? r.plan : r.shop;
+      found = isPlan ? r.plan.filter(e => e.date >= today()) : r.shop;
       $('[data-info]', d).textContent = found.length ? `${found.length} ${found.length === 1 ? 'Eintrag' : 'Einträge'} erkannt` : 'Noch nichts erkannt.';
       $('[data-add]', d).disabled = $('[data-replace]', d).disabled = !found.length;
     };
     const run = replace => {
       const { token } = mutate(() => {
         const list = isPlan ? linkPlan(found) : found.map(e => ({ id: uid(), ...e }));
-        if (isPlan) S.week = replace ? list : [...S.week, ...list];
+        if (isPlan) S.week = replace ? keepEaten(list, S.week) : [...S.week, ...list];
         else S.shopping = replace ? list : [...S.shopping, ...list];
       });
       closeDialog(); refresh(); toast(`${list_label(found.length)} übernommen`, { actions: [undoAction(token)] });
@@ -4346,7 +4396,7 @@ function stepRows(r, entry = null) {
 function openRecipe(recipe, entry = null, startPortions = null) {
   let portions = startPortions || entry?.portionen || recipe.portionen;
   const r = recipe, done = !!entry && isDone(entry);
-  const sub = entry ? [DAYS[entry.day], entry.meal, done && `erledigt ${fmtShort(entry.done)}`].filter(Boolean).join(' · ') : r.kategorie;
+  const sub = entry ? [isoTag(entry.date), entry.meal, done && `erledigt ${fmtShort(entry.done)}`].filter(Boolean).join(' · ') : r.kategorie;
   const missing = recipeTotals(r).missing;
   dlg.className = 'recipe';
   dlg.innerHTML = `<div class="rz" data-recipe="${esc(r.id)}">
@@ -4405,7 +4455,7 @@ function openRecipe(recipe, entry = null, startPortions = null) {
   const edit = $('[data-edit]', view);
   if (edit) edit.onclick = () => {
     const current = S.week.find(x => x.id === entry.id);
-    if (current) planDialog(current.day, current); else closeDialog();
+    if (current) planDialog(current.date, current); else closeDialog();
   };
   $('[data-cooked]', view).onclick = () => openCooked(r, entry, portions);
   draw();
@@ -4453,10 +4503,10 @@ function openCooked(recipe, entry, startPortions, back = null) {
       }).join('') || '<li><small>Nichts, alle Zutaten sind Gewürze oder Wasser.</small></li>';
       const t = recipeTotals(recipe, v.eaten), more = t.missing.length ? 'mindestens ' : '';
       const rest = v.cooked - v.eaten;
-      const planned = entry && entry.day !== weekdayIndex(today());
+      const planned = entry && entry.date !== today();
       $('.cooked-result', d).innerHTML = `<p class="cook-sum">${v.eaten ? `Heute dazu: ${t.p === null ? 'Protein unbekannt' : `${more}${fmtNum(t.p, 0)} g Protein`} · ${t.k === null ? 'kcal unbekannt' : `${fmtNum(t.k, 0)} kcal`}` : 'Heute kommt nichts dazu.'}</p>
         ${rest ? `<p class="cooked-note">${rest === 1 ? '1 Portion kommt' : `${rest} Portionen kommen`} als „${esc(dishName(recipe.name))}“ in den Bestand (${LOCS[v.location]}).</p>` : ''}
-        ${entry ? `<p class="cooked-note">${!v.eaten ? 'Die Mahlzeit bleibt im Plan offen.' : planned ? `Die Mahlzeit steht am ${DAYS_LONG[entry.day]}, gezählt wird heute. Sie wird als erledigt markiert.` : 'Die Mahlzeit wird als erledigt markiert.'}</p>` : ''}`;
+        ${entry ? `<p class="cooked-note">${!v.eaten ? 'Die Mahlzeit bleibt im Plan offen.' : planned ? `Die Mahlzeit steht am ${DAYS_LONG[entry.day]} (${fmtShort(entry.date)}), gezählt wird heute. Sie wird als erledigt markiert.` : 'Die Mahlzeit wird als erledigt markiert.'}</p>` : ''}`;
     };
     const finish = (done, message) => {
       if (!done) return;
@@ -4547,15 +4597,17 @@ function analyzeImport() {
   const answer = readAnswer(parsed, book?.recipes || [], ui.choices);
   const diff = answer.rows.length ? diffInventory(answer.rows) : null;
   /* unverändert ist ein Plan auch, wenn erst das Verknüpfen und Behalten des Gegessenen wieder den jetzigen ergibt */
-  const settled = () => afterAnswer({ answer, plan: parsed.plan, planOn: true }, () => { syncLinked(); return planKey(S.week); });   // verknüpfte Mahlzeiten zeigen die Werte der App
-  const plan = parsed.plan.length && planKey(parsed.plan) !== planKey(S.week) && settled() !== planKey(S.week) ? parsed.plan : null;
+  const coming = parsed.plan.filter(e => e.date >= today());
+  if (parsed.plan.length && !coming.length) parsed.warnings.push('Der Wochenplan in dieser Antwort liegt komplett in der Vergangenheit und wird nicht übernommen.');
+  const settled = () => afterAnswer({ answer, plan: coming, planOn: true }, () => { syncLinked(); return planKey(S.week); });   // verknüpfte Mahlzeiten zeigen die Werte der App
+  const plan = coming.length && planKey(parsed.plan) !== planKey(S.week) && settled() !== planKey(S.week) ? coming : null;
   const shop = answer.shop.length && shopKey(answer.shop) !== shopKey(S.shopping) ? answer.shop : null;
   /* Rezept-JSON wird auch hier erkannt, allein oder neben den Tabellen. Abhakzeilen der Einkaufsliste stören dabei nicht. */
   const rez = answer.recipes.some(r => JSON.stringify(recipeById(r.id)) !== JSON.stringify(r)) ? answer.recipes : null;
   const broken = book?.errors.length ? recipeErrors('Rezepte nicht übernommen, bitte zuerst korrigieren:', book.errors) : '';
   const foods = answer.fresh.length + answer.picked.length;
   if (!diff && !plan && !shop && !rez && !foods) {
-    box.innerHTML = broken || (book || parsed.hasTable || parsed.plan.length || parsed.shop.length
+    box.innerHTML = broken || (parsed.plan.length && !coming.length ? `<div class="note warn">${icon('clock')} <span>${esc(parsed.warnings.at(-1))}</span></div>` : book || parsed.hasTable || parsed.plan.length || parsed.shop.length
       ? `<div class="note ok">${icon('check')} Alles schon auf diesem Stand, nichts zu ändern.</div>`
       : `<div class="note warn">${icon('clock')} Nichts erkannt. Erwartet wird eine Tabelle mit der Kopfzeile „| Artikel | Menge | Einheit | Lagerort | …“ oder Rezept-JSON.</div>`);
     return;
@@ -4584,7 +4636,7 @@ function analyzeImport() {
     if (diff.removed.length) html += '<div class="diff-group rem"><h3>Entfernt</h3>' + diff.removed.map((r, i) => line('removed', i, r.item.name, esc(`${fmtQty(r.item.qty, r.item.unit)} · ${LOCS[r.item.location]} · ${r.reason}`), ui.imp.removed.has(i))).join('') + '</div>';
     if (!diff.added.length && !diff.changed.length && !diff.removed.length) html += `<div class="note ok">${icon('check')} Der Bestand ist unverändert.</div>`;
   }
-  if (plan) html += '<div class="diff-group chg"><h3>Wochenplan</h3>' + line('plan', 0, `Wochenplan ersetzen (${plan.length} ${plan.length === 1 ? 'Eintrag' : 'Einträge'})`, plan.map(e => `<span class="change">${DAYS[e.day]}: ${esc(e.dish)}</span>`).join(''), true) + '</div>';
+  if (plan) html += '<div class="diff-group chg"><h3>Wochenplan</h3>' + line('plan', 0, `Wochenplan ersetzen (${plan.length} ${plan.length === 1 ? 'Eintrag' : 'Einträge'})`, plan.map(e => `<span class="change">${isoTag(e.date)}: ${esc(e.dish)}</span>`).join(''), true) + '</div>';
   if (shop) html += '<div class="diff-group chg"><h3>Einkaufsliste</h3>' + line('shop', 0, `Einkaufsliste ersetzen (${shop.length} ${shop.length === 1 ? 'Eintrag' : 'Einträge'})`, shop.map(e => `<span class="change">${esc(e.text)}</span>`).join(''), true) + '</div>';
   if (parsed.warnings.length) html += `<div class="note warn col">${parsed.warnings.slice(0, 8).map(w => `<span>${esc(w)}</span>`).join('')}</div>`;
   html += `<div id="c-check"></div><div class="form-actions"><button type="button" class="btn primary big" data-act="apply">${icon('check')} <span></span></button></div>`;
@@ -4809,6 +4861,9 @@ async function github(token, path, { method = 'GET', body, raw = false } = {}) {
   throw Object.assign(new Error(message), { status: res.status });
 }
 /* liefert { sha, data, device, at } oder null, wenn noch nichts gespeichert ist */
+/* Ein Stand aus einer älteren App kennt keine Codes oder keine Daten im Plan: dann gelten die von hier */
+const isOldData = d => !d?.lebensmittel || (d.week || []).some(e => !isDate(e.date));
+const borrowDates = week => (week || []).map(e => { if (isDate(e.date)) return e; const mine = S.week.find(x => x.id === e.id && x.day === e.day); return mine ? { ...e, date: mine.date } : e; });
 async function readRemote(cfg) {
   const path = `/repos/${cfg.repo}/contents/${SYNC_FILE}`;
   let file;
@@ -4816,8 +4871,7 @@ async function readRemote(cfg) {
   catch (e) { if (e.status === 404) return null; throw e; }
   const text = file.content ? fromBase64(file.content) : await github(cfg.token, path, { raw: true });
   const box = JSON.parse(text);
-  const old = !box.data?.lebensmittel;   // von einer App ohne Codes geschrieben: die Liste von hier bleibt gültig
-  return { sha: file.sha, rev: Number(box.rev) || 0, old, data: syncData(normalizeState({ ...box.data, version: 1, ...(old ? { lebensmittel: S.lebensmittel } : {}) })), device: box.device || 'anderes Gerät', at: box.at || '' };
+  return { sha: file.sha, rev: Number(box.rev) || 0, old: isOldData(box.data), data: syncData(normalizeState({ ...box.data, version: 1, week: borrowDates(box.data?.week), lebensmittel: box.data?.lebensmittel || S.lebensmittel })), device: box.device || 'anderes Gerät', at: box.at || '' };
 }
 /* GitHub liefert kurz nach dem Schreiben manchmal noch den vorigen Stand. Der darf nie eingearbeitet werden,
    sonst wird Zurückgenommenes oder Verbrauchtes doppelt gerechnet. Deshalb merkt sich jedes Gerät die Versionen. */
@@ -4858,7 +4912,7 @@ async function syncNow(reason = 'auto') {
       if (reason !== 'manual' && uiBusy()) { scheduleSync(4000); return; }
       if (remote && isStale(syncConfig(), remote)) { scheduleSync(2500); return; }   // veraltete Antwort: später nochmal
       let base = stored(SYNC_BASE), local = localData(), changedHere = false;
-      if (base && !base.lebensmittel) base = syncData(normalizeState({ ...base, version: 1 }));   // Stand von vor den Codes
+      if (base && isOldData(base)) base = syncData(normalizeState({ ...base, version: 1, week: borrowDates(base.week) }));   // Stand von vor dem Update
       if (remote && !base) {                       // Speicher dieses Geräts wurde zurückgesetzt
         if (!isBlank(S)) { await chooseStart(cfg, remote); return; }
         adopt(remote.data); keep(SYNC_BASE, remote.data); noteVersion(remote.sha, remote.rev); changedHere = true;
@@ -5044,7 +5098,7 @@ const ACTIONS = {
   'log-undo': b => { if (undoEntry(b.dataset.id)) { refresh(); toast('Zurückgenommen'); } },
   mode: b => { ui.einkaufMode = b.dataset.mode; refresh(); },
   'bulk-add': () => bulkAdd(),
-  'plan-add': b => planDialog(Number(b.dataset.day)),
+  'plan-add': b => planDialog(b.dataset.date),
   'meal-toggle': b => {
     const id = b.dataset.id;
     ui.openMeal = ui.openMeal === id ? null : id;
@@ -5054,7 +5108,7 @@ const ACTIONS = {
     $('.meal', box).focus({ preventScroll: true });
     if (ui.openMeal) box.scrollIntoView({ block: 'start', behavior: reduced() ? 'auto' : 'smooth' });
   },
-  'meal-edit': b => { const e = S.week.find(x => x.id === b.dataset.id); if (e) planDialog(e.day, e); },
+  'meal-edit': b => { const e = S.week.find(x => x.id === b.dataset.id); if (e) planDialog(e.date, e); },
   'meal-ate': b => eatFromPlan(b.dataset.id),
   'prep-tick': b => tickPrep(b.dataset.id, b.dataset.line),
   'sync-connect': () => syncConnect(),
