@@ -4462,15 +4462,27 @@ async function github(token, path, { method = 'GET', body, raw = false } = {}) {
 async function readRemote(cfg) {
   const path = `/repos/${cfg.repo}/contents/${SYNC_FILE}`;
   let file;
-  try { file = await github(cfg.token, path); }
+  try { file = await github(cfg.token, `${path}?t=${Date.now()}`); }
   catch (e) { if (e.status === 404) return null; throw e; }
   const text = file.content ? fromBase64(file.content) : await github(cfg.token, path, { raw: true });
   const box = JSON.parse(text);
-  return { sha: file.sha, data: syncData(normalizeState({ ...box.data, version: 1 })), device: box.device || 'anderes Gerät', at: box.at || '' };
+  return { sha: file.sha, rev: Number(box.rev) || 0, data: syncData(normalizeState({ ...box.data, version: 1 })), device: box.device || 'anderes Gerät', at: box.at || '' };
+}
+/* GitHub liefert kurz nach dem Schreiben manchmal noch den vorigen Stand. Der darf nie eingearbeitet werden,
+   sonst wird Zurückgenommenes oder Verbrauchtes doppelt gerechnet. Deshalb merkt sich jedes Gerät die Versionen. */
+const isStale = (cfg, remote) => (remote.sha !== cfg.sha && (cfg.seen || []).includes(remote.sha)) || (remote.rev > 0 && remote.rev < (cfg.rev || 0));
+function noteVersion(sha, rev) {
+  const cfg = syncConfig();
+  if (!cfg || !sha) return;
+  keep(SYNC_KEY, { ...cfg, sha, rev: Math.max(cfg.rev || 0, rev || 0), seen: [...(cfg.seen || []).filter(x => x !== sha), sha].slice(-60) });
 }
 const deviceName = () => /iPhone/.test(navigator.userAgent) ? 'iPhone' : /iPad/.test(navigator.userAgent) ? 'iPad' : /Android/.test(navigator.userAgent) ? 'Android-Handy' : 'PC';
-const writeRemote = (cfg, data, sha) => github(cfg.token, `/repos/${cfg.repo}/contents/${SYNC_FILE}`, { method: 'PUT',
-  body: { message: `Mealz-Stand (${deviceName()})`, content: toBase64(JSON.stringify({ app: 'mealz', device: deviceName(), at: new Date().toISOString(), data })), ...(sha ? { sha } : {}) } });
+async function writeRemote(cfg, data, remote) {
+  const rev = Math.max(syncConfig()?.rev || 0, remote?.rev || 0) + 1;
+  const done = await github(cfg.token, `/repos/${cfg.repo}/contents/${SYNC_FILE}`, { method: 'PUT',
+    body: { message: `Mealz-Stand (${deviceName()})`, content: toBase64(JSON.stringify({ app: 'mealz', device: deviceName(), at: new Date().toISOString(), rev, data })), ...(remote ? { sha: remote.sha } : {}) } });
+  noteVersion(done?.content?.sha, rev);
+}
 const localData = () => syncData(normalizeState(clone(S)));
 function adopt(data) {
   S = withData(S, data);
@@ -4493,20 +4505,24 @@ async function syncNow(reason = 'auto') {
       const remote = await readRemote(cfg);
       if (syncConfig()?.token !== cfg.token) return;
       if (reason !== 'manual' && uiBusy()) { scheduleSync(4000); return; }
+      if (remote && isStale(syncConfig(), remote)) { scheduleSync(2500); return; }   // veraltete Antwort: später nochmal
       let base = stored(SYNC_BASE), local = localData(), changedHere = false;
       if (remote && !base) {                       // Speicher dieses Geräts wurde zurückgesetzt
         if (!isBlank(S)) { await chooseStart(cfg, remote); return; }
-        adopt(remote.data); keep(SYNC_BASE, remote.data); base = remote.data; local = localData(); changedHere = true;
-      } else if (remote) {
-        const merged = mergeData(base, local, remote.data);
-        if (canonData(merged) !== canonData(local)) { adopt(merged); changedHere = true; }
-        keep(SYNC_BASE, remote.data);              // ab jetzt ist der Speicherstand hier eingearbeitet
-        local = localData();
-      }
-      if (!remote || canonData(local) !== canonData(remote.data)) {
-        try { await writeRemote(cfg, local, remote?.sha); }
-        catch (e) { if (e.status === 409 || e.status === 422) continue; throw e; }
-        keep(SYNC_BASE, local);
+        adopt(remote.data); keep(SYNC_BASE, remote.data); noteVersion(remote.sha, remote.rev); changedHere = true;
+      } else {
+        const merged = remote ? mergeData(base, local, remote.data) : local;
+        /* erst schreiben, dann hier übernehmen: scheitert das Schreiben, bleibt auf diesem Gerät alles, wie es war */
+        if (!remote || canonData(merged) !== canonData(remote.data)) {
+          try { await writeRemote(cfg, merged, remote); }
+          catch (e) { if (e.status === 409 || e.status === 422) { await new Promise(r => setTimeout(r, 900)); continue; } throw e; }
+        } else noteVersion(remote.sha, remote.rev);
+        const now = localData();                   // während des Schreibens kann hier etwas dazugekommen sein
+        if (reason !== 'manual' && uiBusy() && canonData(merged) !== canonData(local)) { keep(SYNC_BASE, local); scheduleSync(4000); return; }
+        const result = canonData(now) === canonData(local) ? merged : mergeData(local, now, merged);
+        keep(SYNC_BASE, merged);
+        if (canonData(result) !== canonData(now)) { adopt(result); changedHere = true; }
+        if (canonData(result) !== canonData(merged)) sync.again = true;
       }
       if (changedHere && remote) toast(`Neuer Stand übernommen (${remote.device})`, { ms: 3000, key: 'sync' });
       sync.warned = '';
@@ -4560,9 +4576,11 @@ async function syncConnect() {
     if (!info.private) throw new Error(`„${SYNC_REPO}“ ist öffentlich. Stelle es auf privat, vorher speichere ich dort nichts.`);
     const cfg = { token, repo };
     const remote = await readRemote(cfg);
-    if (!remote) { if (isBlank(S)) { removeSampleData(); save(); } await writeRemote(cfg, localData()); }
-    syncForget(); keep(SYNC_KEY, cfg);
+    syncForget();
+    if (!remote) { if (isBlank(S)) { removeSampleData(); save(); } await writeRemote(cfg, localData(), null); }
+    keep(SYNC_KEY, cfg);
     input.value = ''; input.blur();
+    if (remote) noteVersion(remote.sha, remote.rev);
     if (!remote) keep(SYNC_BASE, localData());
     else if (isBlank(S)) { adopt(remote.data); keep(SYNC_BASE, remote.data); }
     else if (!await chooseStart(cfg, remote)) return;
