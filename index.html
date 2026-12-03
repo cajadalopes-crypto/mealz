@@ -1641,9 +1641,10 @@ function linkPlan(list) {
   });
 }
 function recipeLine(r) {
-  const t = recipeTotals(r, 1);
+  const t = recipeTotals(r, 1), flat = s => String(s).replace(/\|/g, '/').replace(/\s+/g, ' ');
   const v = x => x === null ? '?' : (t.missing.length ? 'mind. ' : '') + fmtPlain(Math.round(x));
-  return `- ${r.name.replace(/\|/g, '/').replace(/\s+/g, ' ')} | ${r.kategorie} | ${v(t.k)} kcal | ${v(t.p)} g Protein je Portion`;
+  const used = r.zutaten.filter(z => !z.nicht_buchen).map(z => `${recipeAmount(z)} ${flat(z.artikel)}`).join('; ');
+  return `- ${flat(r.name)} (id ${flat(r.id)}${r.portionen > 1 ? `, portionen ${r.portionen}` : ''}) | ${r.kategorie} | ${v(t.k)} kcal | ${v(t.p)} g Protein | je Portion: ${used || '–'}`;
 }
 const sortedRecipes = () => [...S.rezepte].sort((a, b) => MEALTYPES.indexOf(a.kategorie) - MEALTYPES.indexOf(b.kategorie) || a.name.localeCompare(b.name, 'de'));
 const recipesToJson = () => JSON.stringify({ rezepte: S.rezepte }, null, 2);
@@ -2038,7 +2039,7 @@ function simulateWeek({ withFree = true } = {}) {
   const use = (parts, pos) => parts.forEach(x => { if (!uses.has(x.id)) uses.set(x.id, []); uses.get(x.id).push({ pos, qty: x.qty }); });
   weekOrder().forEach((day, pos) => {
     for (const e of S.week.filter(e => e.day === day && !isDone(e))) {
-      const r = recipeById(e.rezeptId);
+      const r = recipeFor(e);   // wie beim "Gegessen": gleicher Name zählt auch ohne Verknüpfung
       if (r) {
         linked++;
         const ready = takeAmount(e.portionen || 1, 'Stück', finishedDishes(r), left);
@@ -2107,6 +2108,18 @@ function shoppingNeed(withFree = false) {
   return { ...sim, lines };
 }
 
+/* Was an den offenen Mahlzeiten nicht aufgeht, in Sätzen. Steht im Text für Claude und erscheint beim Einfügen seiner Antwort. */
+function appCheck() {
+  const c = weekCheck(), out = [];
+  shoppingNeed(true).lines.forEach(l => out.push(`Fehlt im Bestand: ${l.text} (${l.days.join(', ')})${l.noPiece ? ', Gramm je Stück unbekannt' : ''}`));
+  c.warnings.forEach(w => out.push(`${w.expired ? 'Abgelaufen' : 'Wird nicht rechtzeitig verbraucht'}: ${fmtQty(w.rest, w.item.unit)} ${w.item.name} (bis ${DAYS[weekdayIndex(w.item.useBy)]} ${fmtShort(w.item.useBy)})`));
+  c.blind.forEach(b => out.push(`Ohne Rezept und ohne Mengen, die App kann nichts abziehen: ${b}`));
+  c.unread.forEach(u => out.push(`Zutat nicht erkannt: „${u.segment}“ (${DAYS[u.day]})`));
+  new Set(S.week.filter(e => !isDone(e)).map(recipeFor).filter(r => r && r.portionen > 1)).forEach(r =>
+    out.push(`Rezept „${r.name}“ (id ${r.id}) hat portionen ${r.portionen}. Mengen gelten je 1 Portion: bitte mit gleicher id, portionen 1 und Mengen für 1 Portion neu liefern.`));
+  return out;
+}
+
 /* ---------- Einkaufszeilen: "2x500g Skyr", "3 Steaks à 250 g", "10 Eier" ---------- */
 function parseShopLine(line) {
   let s = String(line).trim()
@@ -2160,17 +2173,51 @@ function inventoryTable(items) {
 }
 /* Die Woche beginnt heute: so steht alles in zeitlicher Reihenfolge */
 const weekOrder = () => { const t = weekdayIndex(today()); return [0, 1, 2, 3, 4, 5, 6].map(i => (t + i) % 7); };
-function planToText(week = S.week) {
+function planToText(week = S.week, status = false) {
   const order = weekOrder();
   const notes = week.some(e => e.note);
   const rows = [...week].sort((a, b) => order.indexOf(a.day) - order.indexOf(b.day)).map(e =>
-    `| ${DAYS[e.day]} | ${mdCell(e.meal || '')} | ${mdCell(e.dish)} | ${e.protein === null ? '' : fmtPlain(e.protein)} | ${e.kcal === null ? '' : fmtPlain(e.kcal)} |${notes ? ` ${mdCell((e.note || '').replace(/\r?\n/g, '<br>'))} |` : ''}`);
-  return [`| Tag | Mahlzeit | Gericht | Protein (g) | kcal |${notes ? ' Zutaten |' : ''}`, `|---|---|---|---|---|${notes ? '---|' : ''}`, ...rows].join('\n');
+    `| ${DAYS[e.day]} | ${mdCell(e.meal || '')} | ${mdCell(e.dish)} | ${e.protein === null ? '' : fmtPlain(e.protein)} | ${e.kcal === null ? '' : fmtPlain(e.kcal)} |${notes ? ` ${mdCell((e.note || '').replace(/\r?\n/g, '<br>'))} |` : ''}${status ? ` ${isDone(e) ? 'gegessen' : 'offen'} |` : ''}`);
+  return [`| Tag | Mahlzeit | Gericht | Protein (g) | kcal |${notes ? ' Zutaten |' : ''}${status ? ' Status |' : ''}`, `|---|---|---|---|---|${notes ? '---|' : ''}${status ? '---|' : ''}`, ...rows].join('\n');
 }
 const shopToText = (list = S.shopping) => list.map(e => `- [${e.done ? 'x' : ' '}] ${e.text}`).join('\n');
 
-function buildExport(opts = S.settings.exportOpts) {
-  const out = [`# Mein Vorrat (Stand ${DAYS[weekdayIndex(today())]}, ${fmtDate(today())})`, '', '## Bald aufbrauchen'];
+/* Die gemeinsame Sprache mit dem Claude, der plant. Beschrieben auch in MEALZ-FORMAT.md.
+   Steht immer am Ende des Textes. Keine Zeile darf mit "#" beginnen, sonst gälte sie beim Einlesen als neuer Abschnitt. */
+const FORMAT_GUIDE = [
+  'Du bist mein Essensplaner. Eine App liest deine Antwort maschinell ein, halte deshalb das Format exakt ein.',
+  '',
+  '- Wahr ist nur dieser Stand. Rechne ausschließlich mit der Tabelle unter „Bestand“. Was unter „Heute gegessen“ steht, ist dort schon abgezogen. Eine Mahlzeit mit Status „offen“ ist nur geplant, nicht gegessen. Ältere Stände aus diesem Chat gelten nicht mehr.',
+  '- Widerspricht mein Auftrag dem Stand (z. B. ich habe etwas anderes gegessen), gilt mein Auftrag. Dann gibst du zusätzlich den korrigierten Bestand zurück (Block E).',
+  '- Plane ab heute höchstens 7 Tage, jeden Wochentag nur einmal. Mahlzeiten von heute mit Status „gegessen“ planst du nicht neu, die App behält sie. Was heute ausfällt, lässt du weg.',
+  '- Verbrauche zuerst, was bald abläuft. Rechne vor dem Antworten je Artikel nach: Bedarf aller geplanten Mahlzeiten höchstens so groß wie der Bestand. Reicht etwas nicht, plane um oder setze es auf die Einkaufsliste und sage das.',
+  '- Behebe, was unter „App-Prüfung“ steht.',
+  '- Jede Mahlzeit hat ein Rezept, aus dem Rezeptbuch oder neu. „Gericht“ im Plan ist der Rezeptname, Zeichen für Zeichen.',
+  '- Zutatennamen exakt wie in der Spalte „Artikel“, mit Klammern. Einheiten nur g, ml oder Stück.',
+  '- Rezeptmengen gelten immer für 1 Portion, „portionen“ ist immer 1. Zwei Tage Eintopf sind zwei Planzeilen mit demselben Rezept. Andere Mengen bedeuten ein neues Rezept mit neuer id und neuem Namen; eine vorhandene id überschreibt das alte Rezept.',
+  '- Antworte mit diesen Blöcken in dieser Reihenfolge, unnötige weglassen, keine weiteren Tabellen.',
+  '',
+  '- A) Überschrift „## Hinweise“: kurz, was du geändert hast und was fehlt. Nur Sätze oder Aufzählung.',
+  '- B) Überschrift „## Rezepte“: nur neue oder geänderte Rezepte, in einem eigenen json-Codeblock, so aufgebaut:',
+  '```json',
+  '{"rezepte":[{"id":"reis-mit-skyr","name":"Reis mit Skyr","kategorie":"Abend","portionen":1,"zeit_min":15,"zutaten":[{"artikel":"Basmatireis","menge":70,"einheit":"g"},{"artikel":"Salz","menge":2,"einheit":"g","nicht_buchen":true}],"schritte":[{"text":"Reis kochen.","hitze":"mittel (5)","deckel":"zu","minuten":12}]}]}',
+  '```',
+  '- kategorie ist Frühstück, Mittag, Abend oder Snack. nicht_buchen true bei Salz, Gewürzen und Wasser. deckel ist "zu" oder "auf".',
+  '- C) Überschrift „## Wochenplan“ mit genau dieser Tabelle. Sie ersetzt den ganzen Plan, also alle geplanten Mahlzeiten aufführen.',
+  '| Tag | Mahlzeit | Gericht | Protein (g) | kcal | Zutaten |',
+  '|---|---|---|---|---|---|',
+  '| Fr | Abend | Reis mit Skyr | 40 | 520 | Danach auftauen: 150 g Hähnchenbrust |',
+  '- Tag ist Mo, Di, Mi, Do, Fr, Sa oder So. Mahlzeit ist Frühstück, Mittag, Abend oder Snack.',
+  '- Die Spalte „Zutaten“ bleibt bei Rezepten leer. Erlaubt sind nur Zusatzzeilen, getrennt mit <br>: „Danach auftauen: 150 g Hähnchenbrust, 1 Stück Hüftsteaks“ (bei der letzten Mahlzeit am Tag davor), „Danach ansetzen: Overnight Oats“, „Hinweis: …“.',
+  '- D) Überschrift „## Einkaufsliste“, je Artikel eine Zeile wie „- [ ] 6 Stück Eier“. Ersetzt die Liste.',
+  '- E) Überschrift „## Bestand“, nur wenn mein Auftrag zeigt, dass der Bestand nicht stimmt: die komplette Tabelle mit allen 7 Spalten, jede Zeile einzeln, Datum als TT.MM.JJJJ, „–“ wenn nicht geöffnet. Fehlende Zeilen gelten als weg.'
+];
+const DEFAULT_TASK = 'Plane meine Woche ab heute neu. Rechne nur mit dem, was laut Bestand wirklich da ist.';
+
+function buildExport(opts = S.settings.exportOpts, task = '') {
+  const ahead = [1, 2, 3, 4, 5, 6].map(n => addDays(today(), n)).map(d => `${DAYS[weekdayIndex(d)]} ${fmtShort(d)}`).join(', ');
+  const out = [`# Mein Vorrat (Stand ${DAYS[weekdayIndex(today())]}, ${fmtDate(today())})`, `Mealz-Format 2. Heute ist ${DAYS[weekdayIndex(today())]} ${fmtDate(today())}, danach: ${ahead}`,
+    '', '## Mein Auftrag', String(task).trim().replace(/^#+\s*/gm, '') || DEFAULT_TASK, '', '## Bald aufbrauchen'];
   const soon = soonItems();
   if (!soon.length) out.push('- nichts Dringendes');
   else soon.forEach(i => {
@@ -2194,22 +2241,20 @@ function buildExport(opts = S.settings.exportOpts) {
     out.push('', '## Tagesziele', `- ${fmtPlain(S.settings.kcalGoal)} kcal und ${fmtPlain(S.settings.proteinGoal)} g Protein`,
       `- Heute schon verbraucht: ${fmtPlain(Math.round(t.k))} kcal, ${fmtPlain(Math.round(t.p))} g Protein`);
   }
+  const eaten = dayTotals().entries;
+  out.push('', '## Heute gegessen (schon vom Bestand abgezogen)', ...(eaten.length ? eaten.map(e => `- ${fmtQty(e.qty, e.unit)} ${e.name}`) : ['- noch nichts gebucht']));
   if (opts.taste) {
     const t = S.taste;
     out.push('', '## Geschmack', `- Mag ich: ${t.likes.join(', ') || '–'}`, `- Mag ich nicht: ${t.dislikes.join(', ') || '–'}`);
     if (t.notes.trim()) out.push(`- Notizen: ${t.notes.trim().replace(/\s*\n\s*/g, ' / ').replace(/\|/g, '/')}`);
   }
-  if (opts.plan && S.week.length) out.push('', '## Wochenplan', planToText());
+  if (opts.plan && S.week.length) {
+    const problems = appCheck();
+    out.push('', '## Wochenplan', planToText(S.week, true), '', '## App-Prüfung der offenen Mahlzeiten', ...(problems.length ? problems.map(p => `- ${p}`) : ['- Alles mit dem Bestand gedeckt.']));
+  }
   if (opts.shop && S.shopping.length) out.push('', '## Einkaufsliste', shopToText());
-  const book = opts.rezepte !== false && S.rezepte.length > 0;
-  if (book) out.push('', '## Rezeptbuch', ...sortedRecipes().map(recipeLine));
-  if (opts.guide) out.push('', '## So antwortest du mir',
-    '- Ändert sich der Bestand, gib die vollständige Tabelle unter "Bestand" mit denselben 7 Spalten zurück, am besten alles in einem Markdown-Codeblock. Fehlende Zeilen gelten als entfernt.',
-    '- Menge als Zahl, Einheit g, ml oder Stück, Datum als TT.MM.JJJJ, "–" wenn nicht geöffnet.',
-    '- Wähle die handlichste Einheit: Zählbares (Eier, Obst, Gemüse, Dosen) in Stück, sonst g oder ml.',
-    '- Wochenplan als Tabelle unter "Wochenplan" mit den Spalten Tag, Mahlzeit, Gericht, Protein (g), kcal, Zutaten.',
-    '- Einkaufsliste unter "Einkaufsliste", eine Zeile je Artikel im Format "- [ ] Menge Artikel".');
-  if (opts.guide && book) out.push('- Neue Rezepte als JSON {"rezepte":[…]} mit id, name, kategorie (Frühstück, Mittag, Abend, Snack), portionen, zeit_min, zutaten (artikel exakt wie im Bestand, menge je Portion, einheit g, ml oder Stück, nicht_buchen bei Salz, Gewürzen, Wasser) und schritte (text, hitze, deckel "zu" oder "auf", minuten).');
+  if (opts.rezepte !== false && S.rezepte.length) out.push('', '## Rezeptbuch', ...sortedRecipes().map(recipeLine));
+  if (opts.guide) out.push('', '## So antwortest du mir (Mealz-Format 2)', ...FORMAT_GUIDE);
   return out.join('\n') + '\n';
 }
 
@@ -2276,11 +2321,12 @@ function parsePlanLine(line, currentDay) {
 function parseClaude(text, mode = 'auto') {
   const lines = String(text || '').replace(/\r/g, '').replace(/[\u00a0\u202f]/g, ' ').split('\n');
   const tables = [], shop = [], planLines = [], warnings = [];
-  let cur = null, title = '', section = mode === 'auto' ? '' : mode, planDay = null, partial = false;
+  let cur = null, title = '', section = mode === 'auto' ? '' : mode, planDay = null, partial = false, json = false;
   for (const raw of lines) {
     const l = raw.trim().replace(/^>\s*/, '');
     if (!l) continue;
-    if (/^(```|~~~)/.test(l)) { cur = null; continue; }
+    if (/^(```|~~~)/.test(l)) { cur = null; json = !json && /^(```|~~~)\s*json/i.test(l); continue; }
+    if (json) continue;   // Rezepte liest parseRecipes
     const hm = l.match(/^#{1,6}\s*(.*)$/);
     const sub = !hm && (/^\*\*[^|]+\*\*\s*:?$/.test(l) || /^[^|\t\-*•\[][^|\t]{1,40}:$/.test(l));
     const delim = hm ? null : l.includes('|') ? '|' : raw.includes('\t') ? '\t' : l.split(';').length >= 4 ? ';' : null;
@@ -2288,7 +2334,7 @@ function parseClaude(text, mode = 'auto') {
     if (hm || sub || known) {
       const t = stripMd(hm ? hm[1] : l).replace(/^\*+|\*+|:$/g, '').trim();
       const low = t.toLowerCase();
-      const kind = /rezeptbuch/.test(low) ? 'skip' : /einkauf/.test(low) ? 'shop' : /wochenplan|essensplan|speiseplan|\bplan\b/.test(low) ? 'plan'
+      const kind = /rezeptbuch|app-prüfung|heute gegessen|mein auftrag|^hinweise\b/.test(low) ? 'skip' : /einkauf/.test(low) ? 'shop' : /wochenplan|essensplan|speiseplan|\bplan\b/.test(low) ? 'plan'
         : /so antwortest/.test(low) ? 'skip' : /bestand|vorrat|kühl|eisfach|bald|rezept|zutat|geschmack|tagesziel|nährwert|hinweis|zubereitung/.test(low) ? 'other' : null;
       cur = null;
       const dayHead = section === 'plan' && kind !== 'skip' ? parseDay(t) : null;   // "So antwortest du mir" ist kein Sonntag
@@ -2354,7 +2400,7 @@ function parseClaude(text, mode = 'auto') {
       });
       continue;
     }
-    if (mode !== 'auto' || /^[^\p{L}]*(bald aufbrauchen|(heute )?verbraucht|rezept|zutaten)/iu.test(t.title)) continue;
+    if (mode !== 'auto' || /^[^\p{L}]*(bald aufbrauchen|(heute )?(verbraucht|gegessen)|rezept|zutaten|(mengen)?check|rechnung|prüfung|kontrolle)/iu.test(t.title)) continue;
     const extra = ['loc', 'bought', 'useBy', 'opened'].filter(has).length + (!has('loc') && headingLoc(t.title) ? 1 : 0);
     const total = extra + ['qty', 'unit'].filter(has).length;
     if (extra >= 1 && total >= 2) strict.push(t);
@@ -2482,7 +2528,33 @@ function applyDiff({ added, changed, removedIds }) {
   changed.forEach(c => { const idx = S.items.findIndex(i => i.id === c.item.id); if (idx >= 0) S.items[idx] = clone(c.after); });
   added.forEach(i => S.items.push(clone(i)));
 }
-const planKey = list => JSON.stringify([...list].sort((a, b) => a.day - b.day).map(e => [e.day, e.meal || '', e.dish, e.protein, e.kcal, (e.note || '').replace(/\s+/g, ' ').trim()]));
+/* Was heute gegessen und abgehakt ist, übersteht das Ersetzen des Plans, mit seinen Buchungen */
+const mealSlot = meal => /fr(ü|ue)h/i.test(meal) ? 0 : /mittag/i.test(meal) ? 1 : /abend/i.test(meal) ? 3 : 2;
+function keepEaten(list, old) {
+  const t = today(), d = weekdayIndex(t);
+  const eaten = old.filter(o => o.day === d && o.done === t);
+  if (!eaten.length) return list;
+  const taken = e => e.day === d && eaten.some(o => mealSlot(o.meal) === mealSlot(e.meal) && (mealSlot(e.meal) !== 2 || normName(o.dish) === normName(e.dish)));
+  return [...eaten, ...list.filter(e => !taken(e))].sort((a, b) => a.day - b.day || mealSlot(a.meal) - mealSlot(b.meal));
+}
+/* Übernimmt eine Antwort von Claude in S. Rezepte kommen vor dem Plan, damit er sie verknüpfen kann. */
+function applyAnswer({ diff, added, changed, removed, rez, rezOn, plan, planOn, shop, shopOn }) {
+  if (diff) applyDiff({
+    added: diff.added.filter((x, i) => added.has(i)),
+    changed: diff.changed.filter((x, i) => changed.has(i)),
+    removedIds: diff.removed.filter((x, i) => removed.has(i)).map(r => r.item.id)
+  });
+  if (rezOn) mergeRecipes(rez);
+  if (planOn) { const old = S.week; S.week = keepEaten(linkPlan(plan), old); }
+  if (shopOn) S.shopping = shop.map(e => ({ id: uid(), ...e }));
+}
+/* dieselbe Prüfung für den Stand, wie er nach dem Übernehmen wäre, ohne etwas zu ändern */
+function checkAnswer(answer) {
+  const prev = S; S = clone(prev);
+  try { applyAnswer(answer); return appCheck(); }
+  finally { S = prev; }
+}
+const planKey = list =>JSON.stringify([...list].sort((a, b) => a.day - b.day).map(e => [e.day, e.meal || '', e.dish, e.protein, e.kcal, (e.note || '').replace(/\s+/g, ' ').trim()]));
 const shopKey = list => JSON.stringify(list.map(e => [e.text, !!e.done]));
 
 /* ---------- Daten prüfen und laden ---------- */
@@ -2656,7 +2728,7 @@ const ui = {
   quick: { sel: 0, results: [], picked: null },
   bulk: { rows: [], overrides: new Map(), fromShop: [] },
   einkaufMode: 'single', imp: null, leftOpen: false,
-  openMeal: null, mealPortions: {}, stepsDone: new Set()
+  openMeal: null, mealPortions: {}, stepsDone: new Set(), task: '', problems: null
 };
 
 /* ---------- Effekte ---------- */
@@ -2810,7 +2882,9 @@ async function readClipboard() {
   try { return await navigator.clipboard.readText(); }
   catch (e) { toast('Zwischenablage nicht lesbar. Bitte mit Strg+V ins Feld einfügen.', { type: 'warn' }); return null; }
 }
-const copyForClaude = source => copyWithFeedback(buildExport(), `Bestand kopiert (${S.items.length} Artikel). Jetzt bei Claude einfügen.`, source);
+const claudeText = () => buildExport(S.settings.exportOpts, ui.task);
+const copyForClaude = source => copyWithFeedback(claudeText(), `Alles für Claude kopiert (${S.items.length} Artikel). Jetzt bei Claude einfügen.`, source);
+const problemText = () => ['Die Mealz-App meldet zu deiner Antwort:', ...(ui.problems || []).map(p => `- ${p}`), '', 'Bitte korrigiere das und antworte wieder vollständig im Mealz-Format.'].join('\n');
 
 /* ---------- Verbrauch (gemeinsame Reaktion) ---------- */
 const proteinText = entry => entry.p ? ` · ${fmtNum(entry.p, 0)} g Protein` : '';
@@ -4186,7 +4260,8 @@ MOUNT.claude = el => {
   el.innerHTML = `<h1>Austausch mit Claude</h1><div class="claude-cols">
     <section class="card pad">
       <h2><span class="num">1</span> An Claude</h2>
-      <p class="muted">Kopieren, in den Chat einfügen, planen lassen.</p>
+      <p class="muted">Ein Knopf, alles drin: Bestand, Plan, Rezepte, Prüfung und die Antwort-Regeln. Bei Claude nur einfügen.</p>
+      <label class="field"><span>Dein Auftrag (optional)</span><textarea id="c-task" rows="3" placeholder="z. B. Heute Brot statt Hähnchen gegessen. Plane die Woche neu."></textarea></label>
       <button type="button" class="btn primary huge" data-act="copy">${icon('copy')} Für Claude kopieren</button>
       <div class="opt-row">${opts.map(([k, l]) => `<label class="chip check"><input type="checkbox" data-opt="${k}" ${S.settings.exportOpts[k] ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>
       <details ${innerWidth > 800 ? 'open' : ''}><summary>Vorschau</summary><pre id="c-preview" tabindex="0"></pre></details>
@@ -4198,12 +4273,15 @@ MOUNT.claude = el => {
       <div class="actions"><button type="button" class="btn" data-act="clip">${icon('paste')} Aus Zwischenablage</button><button type="button" class="btn ghost" data-act="clip-clear">${icon('x')} Leeren</button></div>
       <div id="c-diff"></div>
     </section></div>`;
-  $$('[data-opt]', el).forEach(c => c.onchange = () => { S.settings.exportOpts[c.dataset.opt] = c.checked; save(); $('#c-preview', el).textContent = buildExport(); });
+  const preview = () => { $('#c-preview', el).textContent = claudeText(); };
+  $$('[data-opt]', el).forEach(c => c.onchange = () => { S.settings.exportOpts[c.dataset.opt] = c.checked; save(); preview(); });
+  $('#c-task', el).value = ui.task;
+  $('#c-task', el).oninput = e => { ui.task = e.target.value; preview(); };
   let timer;
   $('#c-in', el).oninput = () => { clearTimeout(timer); timer = setTimeout(analyzeImport, 220); };
 };
 UPDATE.claude = el => {
-  $('#c-preview', el).textContent = buildExport();
+  $('#c-preview', el).textContent = claudeText();
   analyzeImport();
 };
 function renderRecipeList(el) {
@@ -4230,10 +4308,12 @@ function analyzeImport() {
   if (!text.trim()) { box.innerHTML = ''; return; }
   const parsed = parseClaude(text);
   const diff = parsed.rows.length ? diffInventory(parsed.rows) : null;
-  const plan = parsed.plan.length && planKey(parsed.plan) !== planKey(S.week) ? parsed.plan : null;
+  /* unverändert ist ein Plan auch, wenn erst das Verknüpfen und Behalten des Gegessenen wieder den jetzigen ergibt */
+  const plan = parsed.plan.length && planKey(parsed.plan) !== planKey(S.week) && planKey(keepEaten(linkPlan(parsed.plan), S.week)) !== planKey(S.week) ? parsed.plan : null;
   const shop = parsed.shop.length && shopKey(parsed.shop) !== shopKey(S.shopping) ? parsed.shop : null;
   /* Rezept-JSON wird auch hier erkannt, allein oder neben den Tabellen. Abhakzeilen der Einkaufsliste stören dabei nicht. */
-  const book = /"(zutaten|rezepte|schritte)"/.test(text) ? parseRecipes(text.replace(/^[ \t]*[-*] \[[ xX]?\].*$/gm, '')) : null;
+  const own = text.replace(/^## So antwortest du mir[\s\S]*$/m, '');   // das Beispiel in den Regeln ist kein Rezept
+  const book = /"(zutaten|rezepte|schritte)"/.test(own) ? parseRecipes(own.replace(/^[ \t]*[-*] \[[ xX]?\].*$/gm, '')) : null;
   const rez = book && book.recipes.some(r => JSON.stringify(recipeById(r.id)) !== JSON.stringify(r)) ? book.recipes : null;
   const broken = book?.errors.length ? recipeErrors('Rezepte nicht übernommen, bitte zuerst korrigieren:', book.errors) : '';
   if (!diff && !plan && !shop && !rez) {
@@ -4264,13 +4344,17 @@ function analyzeImport() {
   if (plan) html += '<div class="diff-group chg"><h3>Wochenplan</h3>' + line('plan', 0, `Wochenplan ersetzen (${plan.length} ${plan.length === 1 ? 'Eintrag' : 'Einträge'})`, plan.map(e => `<span class="change">${DAYS[e.day]}: ${esc(e.dish)}</span>`).join(''), true) + '</div>';
   if (shop) html += '<div class="diff-group chg"><h3>Einkaufsliste</h3>' + line('shop', 0, `Einkaufsliste ersetzen (${shop.length} ${shop.length === 1 ? 'Eintrag' : 'Einträge'})`, shop.map(e => `<span class="change">${esc(e.text)}</span>`).join(''), true) + '</div>';
   if (parsed.warnings.length) html += `<div class="note warn col">${parsed.warnings.slice(0, 8).map(w => `<span>${esc(w)}</span>`).join('')}</div>`;
-  html += `<div class="form-actions"><button type="button" class="btn primary big" data-act="apply">${icon('check')} <span></span></button></div>`;
+  html += `<div id="c-check"></div><div class="form-actions"><button type="button" class="btn primary big" data-act="apply">${icon('check')} <span></span></button></div>`;
   box.innerHTML = html;
   const count = () => {
     const m = ui.imp, n = m.added.size + m.changed.size + m.removed.size + (m.planOn ? 1 : 0) + (m.shopOn ? 1 : 0) + (m.rezOn ? m.rez.length : 0);
     const b = $('[data-act=apply]', box);
     const onlyRecipes = m.rezOn && n === m.rez.length;
     b.disabled = !n; $('span', b).textContent = !n ? 'Nichts ausgewählt' : onlyRecipes ? `${recipeCount(n)} importieren` : `${n} ${n === 1 ? 'Änderung' : 'Änderungen'} übernehmen`;
+    const check = $('#c-check', box);
+    ui.problems = m.plan || m.diff ? checkAnswer(m) : null;
+    check.innerHTML = ui.problems === null ? '' : !ui.problems.length ? `<div class="note ok">${icon('check')} App-Prüfung: Alle offenen Mahlzeiten sind mit dem Bestand gedeckt.</div>`
+      : `<div class="note warn col"><b>App-Prüfung: Das geht danach noch nicht auf</b>${ui.problems.slice(0, 14).map(p => `<span>${esc(p)}</span>`).join('')}${ui.problems.length > 14 ? `<span>… und ${ui.problems.length - 14} weitere.</span>` : ''}<button type="button" class="btn small" data-act="check-copy">${icon('copy')} Meldung für Claude kopieren</button></div>`;
   };
   $$('input[data-g]', box).forEach(c => c.onchange = () => {
     const g = c.dataset.g, i = Number(c.dataset.i);
@@ -4286,16 +4370,7 @@ function applyImport(button) {
   const m = ui.imp;
   if (!m) return;
   const origin = centerOf(button);
-  const { token } = mutate(() => {
-    if (m.diff) applyDiff({
-      added: m.diff.added.filter((x, i) => m.added.has(i)),
-      changed: m.diff.changed.filter((x, i) => m.changed.has(i)),
-      removedIds: m.diff.removed.filter((x, i) => m.removed.has(i)).map(r => r.item.id)
-    });
-    if (m.rezOn) mergeRecipes(m.rez);   // vor dem Plan, damit er die neuen Rezepte verknüpfen kann
-    if (m.planOn) S.week = linkPlan(m.plan);
-    if (m.shopOn) S.shopping = m.shop.map(e => ({ id: uid(), ...e }));
-  });
+  const { token } = mutate(() => applyAnswer(m));
   const parts = [];
   if (m.rezOn) parts.push(recipeCount(m.rez.length));
   if (m.diff && (m.added.size || m.changed.size || m.removed.size)) parts.push(`${m.added.size} neu, ${m.changed.size} geändert, ${m.removed.size} entfernt`);
@@ -4736,7 +4811,8 @@ const ACTIONS = {
     refresh(); toast(`Rezept „${r.name}“ gelöscht`, { actions: [undoAction(token)] });
   },
   'rz-export': b => S.rezepte.length ? copyWithFeedback(recipesToJson(), `${S.rezepte.length === 1 ? '1 Rezept' : S.rezepte.length + ' Rezepte'} als JSON kopiert`, b) : toast('Das Rezeptbuch ist leer.', { type: 'warn' }),
-  'plan-copy': b => S.week.length ? copyWithFeedback('## Wochenplan\n' + planToText() + '\n', 'Wochenplan kopiert', b) : toast('Der Wochenplan ist leer.', { type: 'warn' }),
+  'check-copy': b => copyWithFeedback(problemText(), 'Meldung kopiert. Bei Claude einfügen.', b),
+  'plan-copy': b =>S.week.length ? copyWithFeedback('## Wochenplan\n' + planToText() + '\n', 'Wochenplan kopiert', b) : toast('Der Wochenplan ist leer.', { type: 'warn' }),
   'plan-paste': () => pasteDialog('plan'),
   'plan-clear': () => { if (!S.week.length) return; const { token } = mutate(() => { S.week = []; }); refresh(); toast('Wochenplan geleert', { actions: [undoAction(token)] }); },
   'shop-copy': b => S.shopping.length ? copyWithFeedback('## Einkaufsliste\n' + shopToText() + '\n', 'Einkaufsliste kopiert', b) : toast('Die Einkaufsliste ist leer.', { type: 'warn' }),
