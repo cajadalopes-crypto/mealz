@@ -448,6 +448,18 @@ pre { max-height: 420px; overflow: auto; padding: 14px; border-radius: 15px; bac
 .change s { opacity: .65; }
 .change em { font-style: normal; font-weight: 700; color: var(--text); }
 
+.food-new { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 11px 13px; border-radius: 15px; background: color-mix(in srgb, var(--green) 8%, transparent); border: 1px solid color-mix(in srgb, var(--green) 28%, transparent); }
+.food-new span { flex: 1 1 150px; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.food-new small { color: var(--muted); font-size: .82rem; }
+.food-new select { flex: 1 1 180px; min-height: 42px; padding: 8px 10px; border-radius: 12px; border: 1px solid var(--stroke); background: var(--field); }
+.food-list { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 7px; }
+.food-list li { display: flex; align-items: center; gap: 10px; }
+.food-list code { font-size: .8rem; color: var(--muted); }
+.food-list span { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.food-list small { color: var(--muted); font-size: .8rem; }
+#s-foodbox summary { cursor: pointer; }
+.dlg-actions.col { flex-direction: column; align-items: stretch; }
+
 /* ---------- Geschmack und Einstellungen ---------- */
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .two.summary { grid-template-columns: 1fr 1fr; gap: 12px; }
@@ -1062,7 +1074,7 @@ function defaultSettings() {
 }
 function emptyState() {
   return {
-    version: 1, items: [], log: [], week: [], shopping: [], rezepte: [], naehrwerte: {},
+    version: 1, items: [], log: [], week: [], shopping: [], rezepte: [], lebensmittel: [], naehrwerte: {},
     taste: { likes: [], dislikes: [], notes: '' },
     settings: defaultSettings(), lastBackup: null
   };
@@ -1097,7 +1109,8 @@ function makeItem(data) {
     opened: isDate(data.opened) ? data.opened : null,
     protein: pick('protein', g.protein), kcal: pick('kcal', g.kcal),
     pieceG: pick('pieceG', unit === 'Stk' ? g.pieceG : null),
-    portion: num(data.portion), sample: !!data.sample
+    portion: num(data.portion), sample: !!data.sample,
+    ...(asCode(data.code) ? { code: asCode(data.code) } : {})
   };
   if (isDate(data.useBy)) item.useBy = data.useBy;
   else {
@@ -1187,6 +1200,7 @@ function stepFor(item) {
 
 /* ---------- Speichern, Rückgängig ---------- */
 function save() {
+  linkCodes(S);
   rememberNutrition(S);
   syncLinked();
   try { localStorage.setItem(KEY, JSON.stringify(S)); storageOk = true; }
@@ -1433,6 +1447,100 @@ function cookPreset(entry) {
   return { name: entry.dish.replace(/\s*\((portion \d+ von \d+|fertige portion)\)/i, '').trim(), portions, text: amounts.join('\n') };
 }
 
+/* ---------- Lebensmittel und ihre Codes ---------- */
+/* Jedes Lebensmittel hat einen festen Code wie "a8d". Bestand, Rezeptzutaten und Einkaufsliste verweisen darauf,
+   abgezogen wird über den Code, zu sehen ist der Name. Codes bleiben für immer und werden nie neu vergeben. */
+const CODE_LETTERS = 'abcdefghjkmnpqrstuvwxyz', CODE_RE = /^[a-hjkmnp-z][2-9][a-hjkmnp-z]$/, CODE_TAG = /\[\s*([a-z][2-9][a-z])\s*\]/i;
+const asCode = v => { const s = String(v ?? '').replace(/[\[\]\s`*]/g, '').toLowerCase(); return CODE_RE.test(s) ? s : ''; };
+const foodKey = name => fold(stemName(aliasName(name)));       // "Apfel" und "Äpfel" sind dasselbe
+const bareKey = name => foodKey(String(name).replace(/\([^()]*\)/g, ' '));
+const namesOf = f => [f.name, ...f.aliase];
+const unique = list => [...new Set(list.filter(Boolean))];
+const foodById = (code, list = S.lebensmittel) => (code && list.find(f => f.id === code || f.alt.includes(code))) || null;
+/* gleicher Name oder Zweitname; ohne Klammerzusatz nur, wenn eindeutig ("Haferflocken" → "Haferflocken (Kölln)") */
+function foodByName(name, list = S.lebensmittel) {
+  const key = foodKey(name);
+  if (!key) return null;
+  const exact = list.find(f => namesOf(f).some(n => foodKey(n) === key));
+  if (exact) return exact;
+  if (/\(/.test(name)) return null;
+  const hits = list.filter(f => namesOf(f).some(n => bareKey(n) === key));
+  return hits.length === 1 ? hits[0] : null;
+}
+function similarFoods(name, list = S.lebensmittel) {
+  const squash = s => normName(s).replace(/ /g, ''), q = squash(name);
+  /* "Öl" passt zu "Olivenöl" (Wortanfang oder -ende), aber nicht mitten in "Kölln" */
+  return list.map(f => ({ f, score: Math.max(...namesOf(f).map(n => { const m = squash(n);
+    return Math.max(q.length >= 4 ? scoreName(name, n) : 0, q.length >= 3 && normName(n).split(' ').some(w => w.startsWith(q) || w.endsWith(q)) ? 56 : 0, m.length >= 5 && q.includes(m) ? 56 : 0, bareKey(n) === bareKey(name) ? 90 : 0); })) }))
+    .filter(x => x.score >= 50).sort((a, b) => b.score - a.score || a.f.name.localeCompare(b.f.name, 'de')).slice(0, 4).map(x => x.f);
+}
+/* aus dem Namen abgeleitet, damit Handy und PC für dasselbe Lebensmittel denselben Code bilden */
+function freeCode(name, list) {
+  const taken = new Set(list.flatMap(f => [f.id, ...f.alt]));
+  for (let salt = 0; ; salt++) {
+    let h = 2166136261;
+    for (const ch of foodKey(name) + '#' + salt) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+    const code = CODE_LETTERS[h % 23] + '23456789'[(h >>> 8) % 8] + CODE_LETTERS[(h >>> 16) % 23];
+    if (!taken.has(code)) return code;
+  }
+}
+function newFood(name, unit, list, wanted) {
+  const f = { id: wanted && !foodById(wanted, list) ? wanted : freeCode(name, list), name: String(name).trim().slice(0, 80), unit: UNITS.includes(unit) ? unit : 'g', aliase: [], alt: [], pack: '' };
+  list.push(f);
+  return f;
+}
+function joinFoods(into, from) {
+  into.aliase = unique([...into.aliase, from.name, ...from.aliase]).filter(n => n !== into.name);
+  into.alt = unique([...into.alt, from.id, ...from.alt]).filter(c => c !== into.id);
+  into.pack ||= from.pack;
+}
+function cleanFoods(raw) {
+  const out = [];
+  for (const f of Array.isArray(raw) ? raw : []) {
+    const id = asCode(f?.id), name = String(f?.name || '').trim().slice(0, 80);
+    if (!id || !name || out.some(x => x.id === id)) continue;
+    out.push({ id, name, unit: UNITS.includes(f.unit) ? f.unit : 'g', aliase: (Array.isArray(f.aliase) ? f.aliase : []).map(String).slice(0, 30),
+      alt: (Array.isArray(f.alt) ? f.alt : []).map(asCode).filter(Boolean).slice(0, 30), pack: String(f.pack || '').slice(0, 60) });
+  }
+  return out;
+}
+const zutat = (z, f) => ({ code: f.id, artikel: f.name, ...(z.menge !== undefined ? { menge: z.menge } : {}), ...(z.einheit ? { einheit: z.einheit } : {}), ...(z.nicht_buchen ? { nicht_buchen: true } : {}) });
+/* Gibt allem ohne Code einen. Es zählt der Name, wie er dasteht; der Code folgt ihm. */
+function linkCodes(state) {
+  const list = state.lebensmittel, seen = new Map();
+  for (const f of [...list].sort((a, b) => a.id.localeCompare(b.id))) {   // doppelt angelegt (zwei Geräte): eines bleibt
+    const key = foodKey(f.name), kept = seen.get(key);
+    if (!kept) seen.set(key, f); else { joinFoods(kept, f); list.splice(list.indexOf(f), 1); }
+  }
+  const open = [];
+  const link = (found, name, unit, rank, set) => { if (found) set(found); else open.push({ name, unit, rank, set }); };
+  for (const i of state.items) {
+    if (i.sample) continue;
+    const old = foodById(i.code, list);
+    link(foodByName(i.name, list) || (old && namesOf(old).some(n => bareKey(n) === bareKey(i.name)) ? old : null), i.name, i.unit, 0, f => { i.code = f.id; });
+  }
+  for (const r of state.rezepte) r.zutaten.forEach((z, n) => link(foodByName(z.artikel, list) || foodById(z.code, list), z.artikel, z.einheit === 'Stück' ? 'Stk' : z.einheit, 1, f => { r.zutaten[n] = zutat(z, f); }));
+  open.sort((a, b) => a.rank - b.rank || foodKey(a.name).localeCompare(foodKey(b.name)) || a.name.localeCompare(b.name))
+    .forEach(o => o.set(foodByName(o.name, list) || newFood(o.name, o.unit, list)));
+  for (const e of state.shopping) {
+    if (e.sample) continue;
+    const f = foodByName(parseShopLine(e.text)?.name || '', list) || foodById(e.code, list);
+    if (f) e.code = f.id; else delete e.code;
+  }
+}
+/* nur innerhalb von mutate(): zwei Einträge sind dasselbe Lebensmittel */
+function mergeFoods(fromId, intoId) {
+  const from = foodById(fromId), into = foodById(intoId);
+  if (!from || !into || from === into) return false;
+  joinFoods(into, from);
+  S.lebensmittel = S.lebensmittel.filter(f => f !== from);
+  S.items.forEach(i => { if (i.code === from.id) { i.code = into.id; i.name = into.name; } });
+  S.rezepte.forEach(r => { r.zutaten = r.zutaten.map(z => z.code === from.id ? zutat(z, into) : z); });
+  S.shopping.forEach(e => { if (e.code === from.id) e.code = into.id; });
+  if (Object.hasOwn(S.naehrwerte, from.name) && !Object.hasOwn(S.naehrwerte, into.name)) S.naehrwerte[into.name] = S.naehrwerte[from.name];
+  return true;
+}
+
 /* ---------- Rezeptbuch ---------- */
 /* Zutatenmengen gelten je Portion. "artikel" wird nur bei exakt gleichem Namen zugeordnet. */
 const MEALTYPES = ['Frühstück', 'Mittag', 'Abend', 'Snack'];
@@ -1466,7 +1574,7 @@ function checkRecipe(raw, index) {
     const einheit = u === 'g' ? 'g' : u === 'ml' ? 'ml' : /^(stück|stueck|stk)\.?$/.test(u) ? 'Stück' : '';
     if (!(menge > 0) && !(skip && empty(z.menge))) bad(at('menge'), 'muss eine Zahl größer als 0 sein.');
     if (!einheit && !(skip && empty(z.einheit))) bad(at('einheit'), `muss g, ml oder Stück sein${u ? `, nicht „${text(z.einheit)}“` : ''}.`);
-    r.zutaten.push({ artikel, ...(menge > 0 ? { menge } : {}), ...(einheit ? { einheit } : {}), ...(skip ? { nicht_buchen: true } : {}) });
+    r.zutaten.push({ ...(asCode(z.code) ? { code: asCode(z.code) } : {}), artikel, ...(menge > 0 ? { menge } : {}), ...(einheit ? { einheit } : {}), ...(skip ? { nicht_buchen: true } : {}) });
   });
   if (!Array.isArray(raw.schritte) || !raw.schritte.length) bad('„schritte“', 'muss eine Liste mit mindestens einem Schritt sein.');
   else raw.schritte.forEach((s, i) => {
@@ -1536,9 +1644,10 @@ function rememberNutrition(state, fromLog = false) {
   if (fromLog) [...state.log].reverse().forEach(e => put(e.before, true));
   state.items.forEach(i => put(i, false));
 }
-function findNutrition(artikel) {
-  const sources = S.items.filter(i => i.name === artikel);
-  if (Object.hasOwn(S.naehrwerte, artikel)) sources.push(S.naehrwerte[artikel]);
+function findNutrition(artikel, code) {
+  const f = foodById(code) || foodByName(artikel);
+  const sources = [...S.items.filter(i => i.name === artikel), ...(f ? S.items.filter(i => i.code === f.id) : [])];
+  for (const n of unique([artikel, ...(f ? namesOf(f) : [])])) if (Object.hasOwn(S.naehrwerte, n)) sources.push(S.naehrwerte[n]);
   if (!sources.length) return null;
   const first = k => sources.find(s => s[k] !== null && s[k] !== undefined)?.[k] ?? null;
   return { protein: first('protein'), kcal: first('kcal'), pieceG: first('pieceG') };
@@ -1549,7 +1658,7 @@ function recipeTotals(r, portions = 1) {
   const missing = new Set();
   for (const z of r.zutaten) {
     if (z.nicht_buchen) continue;
-    const info = findNutrition(z.artikel);
+    const info = findNutrition(z.artikel, z.code);
     const grams = !info ? null : z.einheit === 'Stück' ? (info.pieceG ? z.menge * portions * info.pieceG : null) : z.menge * portions;
     if (grams === null || info.protein === null || info.kcal === null) missing.add(z.artikel);
     if (grams === null || (info.protein === null && info.kcal === null)) continue;
@@ -1609,13 +1718,13 @@ function removeRecipe(id) {
 /* Hinweise beim Import: Zutaten, für die nichts berechnet werden kann */
 function recipeWarnings(recipes) {
   const out = new Map();
-  const names = [...new Set([...S.items.map(i => i.name), ...Object.keys(S.naehrwerte)])];
   for (const r of recipes) for (const z of r.zutaten) {
     if (z.nicht_buchen || out.has(z.artikel)) continue;
-    const info = findNutrition(z.artikel);
+    const info = findNutrition(z.artikel, z.code);
     if (!info) {
-      const near = names.map(n => [n, normName(n) === normName(z.artikel) ? 101 : scoreName(z.artikel, n)]).sort((a, b) => b[1] - a[1])[0];
-      out.set(z.artikel, `„${z.artikel}“ steht so nicht im Bestand und nicht in den Nährwerten${near && near[1] >= 55 ? `. Gemeint ist vielleicht „${near[0]}“` : ''}.`);
+      const own = foodById(z.code) || foodByName(z.artikel);
+      const near = similarFoods(z.artikel, S.lebensmittel.filter(f => f !== own))[0];
+      out.set(z.artikel, `„${z.artikel}“: Nährwerte fehlen${near ? `. Ist das vielleicht dasselbe wie „${near.name}“?` : '.'}`);
     } else if (z.einheit === 'Stück' && !info.pieceG) out.set(z.artikel, `„${z.artikel}“: Gramm je Stück fehlt, trage es beim Artikel nach.`);
     else if (info.protein === null || info.kcal === null) out.set(z.artikel, `„${z.artikel}“: Protein oder kcal je 100 g fehlt.`);
   }
@@ -1643,7 +1752,7 @@ function linkPlan(list) {
 function recipeLine(r) {
   const t = recipeTotals(r, 1), flat = s => String(s).replace(/\|/g, '/').replace(/\s+/g, ' ');
   const v = x => x === null ? '?' : (t.missing.length ? 'mind. ' : '') + fmtPlain(Math.round(x));
-  const used = r.zutaten.filter(z => !z.nicht_buchen).map(z => `${recipeAmount(z)} ${flat(z.artikel)}`).join('; ');
+  const used = r.zutaten.filter(z => !z.nicht_buchen).map(z => `${recipeAmount(z)} ${flat(z.artikel)}${z.code ? ` [${z.code}]` : ''}`).join('; ');
   return `- ${flat(r.name)} (id ${flat(r.id)}${r.portionen > 1 ? `, portionen ${r.portionen}` : ''}) | ${r.kategorie} | ${v(t.k)} kcal | ${v(t.p)} g Protein | je Portion: ${used || '–'}`;
 }
 const sortedRecipes = () => [...S.rezepte].sort((a, b) => MEALTYPES.indexOf(a.kategorie) - MEALTYPES.indexOf(b.kategorie) || a.name.localeCompare(b.name, 'de'));
@@ -1654,7 +1763,11 @@ const recipesToJson = () => JSON.stringify({ rezepte: S.rezepte }, null, 2);
 const isDone = e => !!e.done && diffDays(today(), e.done) < 7;
 /* angebrochene Zeilen zuerst, sonst die mit dem frühesten "aufbrauchen bis" */
 const useOrder = (a, b) => (b.opened ? 1 : 0) - (a.opened ? 1 : 0) || byUrgency(a, b);
-const stockLines = artikel => S.items.filter(i => i.name === artikel && i.qty > 0.001).sort(useOrder);
+/* abgezogen wird über den Code; Artikel ohne Code (Beispieldaten) zählen über den Namen */
+const stockLines = (artikel, code) => {
+  const f = foodById(code) || foodByName(artikel);
+  return S.items.filter(i => i.qty > 0.001 && (f && i.code ? i.code === f.id : i.name === artikel)).sort(useOrder);
+};
 const finishedDishes = r => {
   const names = [normName(r.name), normName(dishName(r.name))];
   return S.items.filter(i => i.unit === 'Stk' && i.qty > 0.001 && names.includes(normName(i.name))).sort(useOrder);
@@ -1687,7 +1800,7 @@ function takeAmount(amount, einheit, lines, left) {
 }
 function planRecipe(r, portions, left = new Map()) {
   return r.zutaten.filter(z => !z.nicht_buchen).map(z => {
-    const amount = round(z.menge * portions), lines = stockLines(z.artikel);
+    const amount = round(z.menge * portions), lines = stockLines(z.artikel, z.code);
     const t = takeAmount(amount, z.einheit, lines, left);
     const state = !lines.length ? 'missing' : !t.usable ? 'unit' : t.rest > 0.001 ? 'short' : 'ok';
     return { z, amount, parts: t.parts, rest: t.rest, state };
@@ -1734,7 +1847,7 @@ function bookCooked({ recipeId, entryId, portions, eaten, location }) {
   if (!r || !(portions >= 1)) return null;
   const rows = planRecipe(r, portions), all = eaten >= portions, totals = recipeTotals(r, portions);
   const grams = r.zutaten.filter(z => !z.nicht_buchen)
-    .reduce((a, z) => a + z.menge * portions * (z.einheit === 'Stück' ? findNutrition(z.artikel)?.pieceG || 0 : 1), 0);
+    .reduce((a, z) => a + z.menge * portions * (z.einheit === 'Stück' ? findNutrition(z.artikel, z.code)?.pieceG || 0 : 1), 0);
   const takes = new Map();   // je Zeile nur einmal abziehen, auch wenn zwei Zutaten denselben Artikel nennen
   rows.forEach(row => row.parts.forEach(x => takes.set(x.id, round((takes.get(x.id) || 0) + x.qty))));
   return mutate(() => {
@@ -1752,7 +1865,7 @@ function bookCooked({ recipeId, entryId, portions, eaten, location }) {
     if (all) {
       /* fehlt etwas im Bestand, zählt es trotzdem: gegessen wurde das ganze Rezept */
       for (const row of rows.filter(x => x.rest > 0.001)) {
-        const info = findNutrition(row.z.artikel);
+        const info = findNutrition(row.z.artikel, row.z.code);
         log(makeItem({ name: row.z.artikel, qty: row.rest, unit: row.z.einheit === 'Stück' ? 'Stk' : row.z.einheit,
           protein: info?.protein ?? null, kcal: info?.kcal ?? null, pieceG: info?.pieceG ?? null }), row.rest, { ohneBestand: true });
       }
@@ -1950,7 +2063,7 @@ const cleanPrep = list => (Array.isArray(list) ? list : []).filter(x => x && typ
 /* ---------- Abgleich zwischen Geräten: Zusammenführen ---------- */
 /* Aussehen, Kopier-Haken und das Datum der letzten Sicherung bleiben je Gerät */
 const SHARED_SETTINGS = ['kcalGoal', 'proteinGoal', 'portionG', 'redDays', 'yellowDays', 'shelf'];
-const SHARED_LISTS = ['items', 'log', 'week', 'shopping', 'rezepte'];
+const SHARED_LISTS = ['items', 'log', 'week', 'shopping', 'rezepte', 'lebensmittel'];
 const syncData = state => ({
   ...Object.fromEntries(SHARED_LISTS.map(k => [k, clone(state[k])])),
   naehrwerte: clone(state.naehrwerte), taste: clone(state.taste),
@@ -2012,6 +2125,7 @@ function firstMerge(winner, other) {
   const out = clone(winner), names = new Set(out.rezepte.map(r => looseName(r.name))), ids = new Set(out.rezepte.map(r => r.id));
   for (const r of other.rezepte) if (!names.has(looseName(r.name)) && !ids.has(r.id)) out.rezepte.push(clone(r));
   out.naehrwerte = { ...clone(other.naehrwerte), ...out.naehrwerte };
+  for (const f of other.lebensmittel) if (!foodByName(f.name, out.lebensmittel) && !foodById(f.id, out.lebensmittel)) out.lebensmittel.push(clone(f));
   const t = out.taste;
   if (!t.likes.length && !t.dislikes.length && !t.notes) out.taste = clone(other.taste);
   return out;
@@ -2047,7 +2161,7 @@ function simulateWeek({ withFree = true } = {}) {
         if (ready.rest <= 0.001) continue;
         for (const row of planRecipe(r, ready.rest, left)) {
           use(row.parts, pos);
-          if (row.rest > 0.001) missing.push({ name: row.z.artikel, unit: row.z.einheit === 'Stück' ? 'Stk' : row.z.einheit, qty: row.rest, day, noPiece: row.state === 'unit' });
+          if (row.rest > 0.001) missing.push({ name: row.z.artikel, code: row.z.code, unit: row.z.einheit === 'Stück' ? 'Stk' : row.z.einheit, qty: row.rest, day, noPiece: row.state === 'unit' });
         }
         continue;
       }
@@ -2064,9 +2178,9 @@ function simulateWeek({ withFree = true } = {}) {
         if (first && isSeasoning(first.name)) continue;
         const amount = first ? resolveAmount(parsed, first) : null;
         if (!(amount > 0)) { unread.push({ segment, day }); continue; }
-        const t = takeAmount(amount, first.unit === 'Stk' ? 'Stück' : first.unit, stockLines(first.name), left);
+        const t = takeAmount(amount, first.unit === 'Stk' ? 'Stück' : first.unit, stockLines(first.name, first.code), left);
         use(t.parts, pos);
-        if (t.rest > 0.001) missing.push({ name: first.name, unit: first.unit, qty: t.rest, day });
+        if (t.rest > 0.001) missing.push({ name: first.name, code: first.code, unit: first.unit, qty: t.rest, day });
       }
     }
   });
@@ -2101,23 +2215,33 @@ function shoppingNeed(withFree = false) {
   const sim = simulateWeek({ withFree }), groups = new Map();
   for (const m of sim.missing) {
     const key = m.name + '|' + m.unit;
-    const g = groups.get(key) || { name: m.name, unit: m.unit, qty: 0, days: new Set(), noPiece: false };
+    const g = groups.get(key) || { name: m.name, code: m.code, unit: m.unit, qty: 0, days: new Set(), noPiece: false };
     g.qty += m.qty; g.days.add(DAYS[m.day]); g.noPiece ||= !!m.noPiece; groups.set(key, g);
   }
-  const lines = [...groups.values()].map(g => ({ text: `${fmtPlain(Math.ceil(g.qty - (g.unit === 'Stk' ? 0.05 : 0.01)))} ${g.unit} ${g.name}`, days: [...g.days], noPiece: g.noPiece }));
+  const lines = [...groups.values()].map(g => { const qty = Math.ceil(g.qty - (g.unit === 'Stk' ? 0.05 : 0.01));
+    return { text: `${fmtPlain(qty)} ${g.unit} ${g.name}`, code: g.code, unit: g.unit, qty, days: [...g.days], noPiece: g.noPiece }; });
   return { ...sim, lines };
 }
 
-/* Was an den offenen Mahlzeiten nicht aufgeht, in Sätzen. Steht im Text für Claude und erscheint beim Einfügen seiner Antwort. */
+/* Was an den offenen Mahlzeiten nicht aufgeht, in Sätzen. Steht im Text für Claude und erscheint beim Einfügen seiner Antwort.
+   "problems" geht nicht auf, "buy" fehlt noch, steht aber auf der Einkaufsliste. */
 function appCheck() {
-  const c = weekCheck(), out = [];
-  shoppingNeed(true).lines.forEach(l => out.push(`Fehlt im Bestand: ${l.text} (${l.days.join(', ')})${l.noPiece ? ', Gramm je Stück unbekannt' : ''}`));
+  const c = weekCheck(), out = [], buy = [];
+  for (const l of shoppingNeed(true).lines) {
+    const what = `${l.text} (${l.days.join(', ')})${l.noPiece ? ', Gramm je Stück unbekannt' : ''}`;
+    const listed = S.shopping.filter(e => !e.sample && l.code && e.code === l.code);
+    if (!listed.length) { out.push(`Fehlt im Bestand und auf der Einkaufsliste: ${what}`); continue; }
+    const rows = listed.map(e => parseShopLine(e.text)), have = rows.reduce((a, p) => a + (p && p.unit === l.unit ? p.qty : 0), 0);
+    if (rows.some(p => !p || p.unit !== l.unit)) buy.push(`${what}: steht auf der Einkaufsliste als „${listed.map(e => e.text).join(', ')}“, Menge bitte prüfen`);
+    else if (have + 0.01 >= l.qty) buy.push(`${what} steht auf der Einkaufsliste`);
+    else out.push(`Einkaufsliste reicht nicht: ${what}, dort stehen nur ${fmtQty(have, l.unit)}`);
+  }
   c.warnings.forEach(w => out.push(`${w.expired ? 'Abgelaufen' : 'Wird nicht rechtzeitig verbraucht'}: ${fmtQty(w.rest, w.item.unit)} ${w.item.name} (bis ${DAYS[weekdayIndex(w.item.useBy)]} ${fmtShort(w.item.useBy)})`));
   c.blind.forEach(b => out.push(`Ohne Rezept und ohne Mengen, die App kann nichts abziehen: ${b}`));
   c.unread.forEach(u => out.push(`Zutat nicht erkannt: „${u.segment}“ (${DAYS[u.day]})`));
   new Set(S.week.filter(e => !isDone(e)).map(recipeFor).filter(r => r && r.portionen > 1)).forEach(r =>
     out.push(`Rezept „${r.name}“ (id ${r.id}) hat portionen ${r.portionen}. Mengen gelten je 1 Portion: bitte mit gleicher id, portionen 1 und Mengen für 1 Portion neu liefern.`));
-  return out;
+  return { problems: out, buy };
 }
 
 /* ---------- Einkaufszeilen: "2x500g Skyr", "3 Steaks à 250 g", "10 Eier" ---------- */
@@ -2125,6 +2249,8 @@ function parseShopLine(line) {
   let s = String(line).trim()
     .replace(/^[-*•]\s*(\[[ x✓✔]?\]\s*)?/i, '').replace(/^\d+[.)]\s+/, '').replace(/[*_`]/g, '').trim();
   if (!s) return null;
+  let code = '';
+  s = s.replace(CODE_TAG, (m, c) => { code = asCode(c); return code ? ' ' : m; });
   s = cleanFractions(s);
   let location = null, useBy = null;
   s = s.replace(/\b(?:bis|mhd)\s*:?\s*(\d{1,2}\.\s?\d{1,2}\.(?:\d{2,4})?|\d{4}-\d{2}-\d{2})/i, (m, d) => { useBy = parseDate(d); return ' '; });
@@ -2160,7 +2286,7 @@ function parseShopLine(line) {
   } else { qty = 1; unit = 'Stk'; pieceG = g.pieceG; }
   if (unit === 'Stk' && pieceG === null && g.unit === 'Stk') pieceG = g.pieceG;
   const cap = name.charAt(0).toUpperCase() + name.slice(1);
-  return { name: cap, qty, unit, category: g.category, location: location || g.location, useBy, protein: g.protein, kcal: g.kcal, pieceG };
+  return { name: cap, qty, unit, category: g.category, location: location || g.location, useBy, protein: g.protein, kcal: g.kcal, pieceG, ...(code ? { code } : {}) };
 }
 
 /* ---------- Export ---------- */
@@ -2168,8 +2294,17 @@ const mdCell = s => String(s).replace(/\|/g, '\\|').replace(/\n/g, ' ');
 function inventoryTable(items) {
   const order = { kuehl: 0, eis: 1, vorrat: 2 };
   const rows = [...items].sort((a, b) => order[a.location] - order[b.location] || byUrgency(a, b)).map(i =>
-    `| ${mdCell(i.name)} | ${fmtPlain(i.qty)} | ${unitLabel(i.unit)} | ${LOCS[i.location]} | ${fmtDate(i.bought)} | ${fmtDate(i.useBy)} | ${i.opened ? fmtDate(i.opened) : '–'} |`);
-  return ['| Artikel | Menge | Einheit | Lagerort | gekauft | aufbrauchen bis | geöffnet |', '|---|---|---|---|---|---|---|', ...rows].join('\n');
+    `| ${mdCell(i.name)} | ${fmtPlain(i.qty)} | ${unitLabel(i.unit)} | ${LOCS[i.location]} | ${fmtDate(i.bought)} | ${fmtDate(i.useBy)} | ${i.opened ? fmtDate(i.opened) : '–'} | ${i.code || '–'} |`);
+  return ['| Artikel | Menge | Einheit | Lagerort | gekauft | aufbrauchen bis | geöffnet | Code |', '|---|---|---|---|---|---|---|---|', ...rows].join('\n');
+}
+/* alle bekannten Lebensmittel, auch aufgebrauchte: damit Claude vorhandene Codes wiederverwendet */
+function foodTable(withValues = true) {
+  const num = v => v === null || v === undefined ? '' : fmtPlain(v);
+  const rows = [...S.lebensmittel].sort((a, b) => a.name.localeCompare(b.name, 'de')).map(f => {
+    const n = findNutrition(f.name, f.id) || {};
+    return `| ${f.id} | ${mdCell(f.name)} | ${unitLabel(f.unit)} | ${num(n.pieceG)} | ${withValues ? num(n.protein) : ''} | ${withValues ? num(n.kcal) : ''} | ${mdCell(f.pack)} | ${mdCell(f.aliase.join(', '))} |`;
+  });
+  return ['| Code | Name | Einheit | g je Stück | Protein je 100 g | kcal je 100 g | Packung | auch genannt |', '|---|---|---|---|---|---|---|---|', ...rows].join('\n');
 }
 /* Die Woche beginnt heute: so steht alles in zeitlicher Reihenfolge */
 const weekOrder = () => { const t = weekdayIndex(today()); return [0, 1, 2, 3, 4, 5, 6].map(i => (t + i) % 7); };
@@ -2180,43 +2315,50 @@ function planToText(week = S.week, status = false) {
     `| ${DAYS[e.day]} | ${mdCell(e.meal || '')} | ${mdCell(e.dish)} | ${e.protein === null ? '' : fmtPlain(e.protein)} | ${e.kcal === null ? '' : fmtPlain(e.kcal)} |${notes ? ` ${mdCell((e.note || '').replace(/\r?\n/g, '<br>'))} |` : ''}${status ? ` ${isDone(e) ? 'gegessen' : 'offen'} |` : ''}`);
   return [`| Tag | Mahlzeit | Gericht | Protein (g) | kcal |${notes ? ' Zutaten |' : ''}${status ? ' Status |' : ''}`, `|---|---|---|---|---|${notes ? '---|' : ''}${status ? '---|' : ''}`, ...rows].join('\n');
 }
-const shopToText = (list = S.shopping) => list.map(e => `- [${e.done ? 'x' : ' '}] ${e.text}`).join('\n');
+const shopToText = (list = S.shopping, codes = false) => list.map(e => `- [${e.done ? 'x' : ' '}] ${e.text}${codes && e.code ? ` [${e.code}]` : ''}`).join('\n');
 
 /* Die gemeinsame Sprache mit dem Claude, der plant. Beschrieben auch in MEALZ-FORMAT.md.
    Steht immer am Ende des Textes. Keine Zeile darf mit "#" beginnen, sonst gälte sie beim Einlesen als neuer Abschnitt. */
 const FORMAT_GUIDE = [
   'Du bist mein Essensplaner. Eine App liest deine Antwort maschinell ein, halte deshalb das Format exakt ein.',
   '',
+  '- Rangfolge beim Planen: 1. nichts verderben lassen, 2. Vorhandenes nutzen, 3. meine Tagesziele, 4. meine Wünsche. Nicht verschwenden geht immer vor Wünschen. Passt ein Wunsch nicht, sage ehrlich warum und schlage eine Alternative vor.',
+  '- Bei Neuem rechne mit üblichen Packungsgrößen und verplane die ganze Packung, oder sage, was eingefroren wird oder übrig bleibt.',
   '- Wahr ist nur dieser Stand. Rechne ausschließlich mit der Tabelle unter „Bestand“. Was unter „Heute gegessen“ steht, ist dort schon abgezogen. Eine Mahlzeit mit Status „offen“ ist nur geplant, nicht gegessen. Ältere Stände aus diesem Chat gelten nicht mehr.',
-  '- Widerspricht mein Auftrag dem Stand (z. B. ich habe etwas anderes gegessen), gilt mein Auftrag. Dann gibst du zusätzlich den korrigierten Bestand zurück (Block E).',
+  '- Widerspricht mein Auftrag dem Stand (z. B. ich habe etwas anderes gegessen), gilt mein Auftrag. Dann gibst du zusätzlich den korrigierten Bestand zurück (Block F).',
   '- Plane ab heute höchstens 7 Tage, jeden Wochentag nur einmal. Mahlzeiten von heute mit Status „gegessen“ planst du nicht neu, die App behält sie. Was heute ausfällt, lässt du weg.',
-  '- Verbrauche zuerst, was bald abläuft. Rechne vor dem Antworten je Artikel nach: Bedarf aller geplanten Mahlzeiten höchstens so groß wie der Bestand. Reicht etwas nicht, plane um oder setze es auf die Einkaufsliste und sage das.',
-  '- Behebe, was unter „App-Prüfung“ steht.',
+  '- Rechne vor dem Antworten je Lebensmittel nach: Bedarf aller geplanten Mahlzeiten höchstens so groß wie Bestand plus Einkaufsliste.',
+  '- Behebe, was unter „App-Prüfung“ steht. Zeilen mit „Einkauf:“ sind in Ordnung, sie stehen schon auf der Liste.',
   '- Jede Mahlzeit hat ein Rezept, aus dem Rezeptbuch oder neu. „Gericht“ im Plan ist der Rezeptname, Zeichen für Zeichen.',
-  '- Zutatennamen exakt wie in der Spalte „Artikel“, mit Klammern. Einheiten nur g, ml oder Stück.',
   '- Rezeptmengen gelten immer für 1 Portion, „portionen“ ist immer 1. Zwei Tage Eintopf sind zwei Planzeilen mit demselben Rezept. Andere Mengen bedeuten ein neues Rezept mit neuer id und neuem Namen; eine vorhandene id überschreibt das alte Rezept.',
+  '- Jedes Lebensmittel hat einen festen Code, siehe „Zutatenliste“. Über diesen Code zieht die App ab. Gib in Rezepten, Einkaufsliste und Bestand immer Code und Namen zusammen an, beides genau wie in der Zutatenliste. Einheiten nur g, ml oder Stück.',
+  '- Steht ein Lebensmittel nicht in der Zutatenliste (prüfe auch andere Schreibweisen), lege es an: neuer Code aus Buchstabe, Ziffer 2 bis 9, Buchstabe (ohne i, l, o), der noch nicht vorkommt, und eine Zeile im Block B. Erfinde nie einen zweiten Code für etwas, das schon da ist.',
   '- Antworte mit diesen Blöcken in dieser Reihenfolge, unnötige weglassen, keine weiteren Tabellen.',
   '',
   '- A) Überschrift „## Hinweise“: kurz, was du geändert hast und was fehlt. Nur Sätze oder Aufzählung.',
-  '- B) Überschrift „## Rezepte“: nur neue oder geänderte Rezepte, in einem eigenen json-Codeblock, so aufgebaut:',
+  '- B) Überschrift „## Neue Zutaten“, nur für neue Lebensmittel, mit Nährwerten und üblicher Packung:',
+  '| Code | Name | Einheit | g je Stück | Protein je 100 g | kcal je 100 g | Packung |',
+  '|---|---|---|---|---|---|---|',
+  '| z9z | Beispielware | g |  | 10 | 200 | 400 g |',
+  '- C) Überschrift „## Rezepte“: nur neue oder geänderte Rezepte, in einem eigenen json-Codeblock, so aufgebaut:',
   '```json',
-  '{"rezepte":[{"id":"reis-mit-skyr","name":"Reis mit Skyr","kategorie":"Abend","portionen":1,"zeit_min":15,"zutaten":[{"artikel":"Basmatireis","menge":70,"einheit":"g"},{"artikel":"Salz","menge":2,"einheit":"g","nicht_buchen":true}],"schritte":[{"text":"Reis kochen.","hitze":"mittel (5)","deckel":"zu","minuten":12}]}]}',
+  '{"rezepte":[{"id":"beispielgericht","name":"Beispielgericht","kategorie":"Abend","portionen":1,"zeit_min":15,"zutaten":[{"code":"z9z","artikel":"Beispielware","menge":70,"einheit":"g"},{"code":"y8y","artikel":"Beispielgewürz","menge":2,"einheit":"g","nicht_buchen":true}],"schritte":[{"text":"Kochen.","hitze":"mittel (5)","deckel":"zu","minuten":12}]}]}',
   '```',
   '- kategorie ist Frühstück, Mittag, Abend oder Snack. nicht_buchen true bei Salz, Gewürzen und Wasser. deckel ist "zu" oder "auf".',
-  '- C) Überschrift „## Wochenplan“ mit genau dieser Tabelle. Sie ersetzt den ganzen Plan, also alle geplanten Mahlzeiten aufführen.',
+  '- D) Überschrift „## Wochenplan“ mit genau dieser Tabelle. Sie ersetzt den ganzen Plan, also alle geplanten Mahlzeiten aufführen.',
   '| Tag | Mahlzeit | Gericht | Protein (g) | kcal | Zutaten |',
   '|---|---|---|---|---|---|',
-  '| Fr | Abend | Reis mit Skyr | 40 | 520 | Danach auftauen: 150 g Hähnchenbrust |',
+  '| Fr | Abend | Beispielgericht | 40 | 520 | Danach auftauen: 150 g Hähnchenbrust |',
   '- Tag ist Mo, Di, Mi, Do, Fr, Sa oder So. Mahlzeit ist Frühstück, Mittag, Abend oder Snack.',
   '- Die Spalte „Zutaten“ bleibt bei Rezepten leer. Erlaubt sind nur Zusatzzeilen, getrennt mit <br>: „Danach auftauen: 150 g Hähnchenbrust, 1 Stück Hüftsteaks“ (bei der letzten Mahlzeit am Tag davor), „Danach ansetzen: Overnight Oats“, „Hinweis: …“.',
-  '- D) Überschrift „## Einkaufsliste“, je Artikel eine Zeile wie „- [ ] 6 Stück Eier“. Ersetzt die Liste.',
-  '- E) Überschrift „## Bestand“, nur wenn mein Auftrag zeigt, dass der Bestand nicht stimmt: die komplette Tabelle mit allen 7 Spalten, jede Zeile einzeln, Datum als TT.MM.JJJJ, „–“ wenn nicht geöffnet. Fehlende Zeilen gelten als weg.'
+  '- E) Überschrift „## Einkaufsliste“, je Lebensmittel eine Zeile mit Menge, Name und Code, wie „- [ ] 500 g Beispielware [z9z]“. Ersetzt die Liste.',
+  '- F) Überschrift „## Bestand“, nur wenn mein Auftrag zeigt, dass der Bestand nicht stimmt: die komplette Tabelle mit allen 8 Spalten, jede Zeile einzeln, Datum als TT.MM.JJJJ, „–“ wenn nicht geöffnet. Fehlende Zeilen gelten als weg.'
 ];
 const DEFAULT_TASK = 'Plane meine Woche ab heute neu. Rechne nur mit dem, was laut Bestand wirklich da ist.';
 
 function buildExport(opts = S.settings.exportOpts, task = '') {
   const ahead = [1, 2, 3, 4, 5, 6].map(n => addDays(today(), n)).map(d => `${DAYS[weekdayIndex(d)]} ${fmtShort(d)}`).join(', ');
-  const out = [`# Mein Vorrat (Stand ${DAYS[weekdayIndex(today())]}, ${fmtDate(today())})`, `Mealz-Format 2. Heute ist ${DAYS[weekdayIndex(today())]} ${fmtDate(today())}, danach: ${ahead}`,
+  const out = [`# Mein Vorrat (Stand ${DAYS[weekdayIndex(today())]}, ${fmtDate(today())})`, `Mealz-Format 3. Heute ist ${DAYS[weekdayIndex(today())]} ${fmtDate(today())}, danach: ${ahead}`,
     '', '## Mein Auftrag', String(task).trim().replace(/^#+\s*/gm, '') || DEFAULT_TASK, '', '## Bald aufbrauchen'];
   const soon = soonItems();
   if (!soon.length) out.push('- nichts Dringendes');
@@ -2226,16 +2368,7 @@ function buildExport(opts = S.settings.exportOpts, task = '') {
     out.push(`- ${i.name}: ${fmtQty(i.qty, i.unit)}, ${LOCS[i.location]}, ${when}`);
   });
   out.push('', '## Bestand', S.items.length ? inventoryTable(S.items) : inventoryTable([]));
-  if (opts.nutrition) {
-    const seen = new Set(), lines = [];
-    S.items.forEach(i => {
-      const k = normName(i.name);
-      if (seen.has(k) || (i.protein === null && i.kcal === null)) return;
-      seen.add(k);
-      lines.push(`${i.name} ${i.protein === null ? '?' : fmtPlain(i.protein)} g P / ${i.kcal === null ? '?' : fmtPlain(i.kcal)} kcal${i.unit === 'Stk' && i.pieceG ? ` (1 Stück ≈ ${fmtPlain(i.pieceG)} g)` : ''}`);
-    });
-    if (lines.length) out.push('', '## Nährwerte pro 100 g', lines.join('; '));
-  }
+  if (S.lebensmittel.length) out.push('', '## Zutatenliste (jedes Lebensmittel mit festem Code)', foodTable(opts.nutrition));
   if (opts.goals) {
     const t = dayTotals();
     out.push('', '## Tagesziele', `- ${fmtPlain(S.settings.kcalGoal)} kcal und ${fmtPlain(S.settings.proteinGoal)} g Protein`,
@@ -2249,12 +2382,12 @@ function buildExport(opts = S.settings.exportOpts, task = '') {
     if (t.notes.trim()) out.push(`- Notizen: ${t.notes.trim().replace(/\s*\n\s*/g, ' / ').replace(/\|/g, '/')}`);
   }
   if (opts.plan && S.week.length) {
-    const problems = appCheck();
-    out.push('', '## Wochenplan', planToText(S.week, true), '', '## App-Prüfung der offenen Mahlzeiten', ...(problems.length ? problems.map(p => `- ${p}`) : ['- Alles mit dem Bestand gedeckt.']));
+    const check = appCheck(), lines = [...check.problems, ...check.buy.map(b => `Einkauf: ${b}`)];
+    out.push('', '## Wochenplan', planToText(S.week, true), '', '## App-Prüfung der offenen Mahlzeiten', ...(lines.length ? lines.map(p => `- ${p}`) : ['- Alles mit dem Bestand gedeckt.']));
   }
-  if (opts.shop && S.shopping.length) out.push('', '## Einkaufsliste', shopToText());
+  if (opts.shop && S.shopping.length) out.push('', '## Einkaufsliste', shopToText(S.shopping, true));
   if (opts.rezepte !== false && S.rezepte.length) out.push('', '## Rezeptbuch', ...sortedRecipes().map(recipeLine));
-  if (opts.guide) out.push('', '## So antwortest du mir (Mealz-Format 2)', ...FORMAT_GUIDE);
+  if (opts.guide) out.push('', '## So antwortest du mir (Mealz-Format 3)', ...FORMAT_GUIDE);
   return out.join('\n') + '\n';
 }
 
@@ -2269,6 +2402,9 @@ function splitCells(line, delim) {
 function colKey(cell) {
   const n = normName(cell);
   if (!n || n.length > 30) return null;
+  if (/^code\b/.test(n)) return 'code';
+  if (/^(g|gramm) (je|pro) stueck|^stueckgewicht/.test(n)) return 'piece';
+  if (/^packung/.test(n)) return 'pack';
   if (/^(artikel|artikelname|name|produkt|zutat|lebensmittel|bezeichnung|item)\b/.test(n)) return 'name';
   if (/^(menge|anzahl|restmenge|rest|bestand)\b/.test(n)) return 'qty';
   if (/^(einheit|unit)\b/.test(n)) return 'unit';
@@ -2320,7 +2456,7 @@ function parsePlanLine(line, currentDay) {
 /* mode: 'auto' (Claude-Antwort), 'plan' oder 'shop' (nur dieser Teil) */
 function parseClaude(text, mode = 'auto') {
   const lines = String(text || '').replace(/\r/g, '').replace(/[\u00a0\u202f]/g, ' ').split('\n');
-  const tables = [], shop = [], planLines = [], warnings = [];
+  const tables = [], shop = [], planLines = [], warnings = [], foods = [];
   let cur = null, title = '', section = mode === 'auto' ? '' : mode, planDay = null, partial = false, json = false;
   for (const raw of lines) {
     const l = raw.trim().replace(/^>\s*/, '');
@@ -2334,7 +2470,7 @@ function parseClaude(text, mode = 'auto') {
     if (hm || sub || known) {
       const t = stripMd(hm ? hm[1] : l).replace(/^\*+|\*+|:$/g, '').trim();
       const low = t.toLowerCase();
-      const kind = /rezeptbuch|app-prüfung|heute gegessen|mein auftrag|^hinweise\b/.test(low) ? 'skip' : /einkauf/.test(low) ? 'shop' : /wochenplan|essensplan|speiseplan|\bplan\b/.test(low) ? 'plan'
+      const kind = /rezeptbuch|zutatenliste|app-prüfung|heute gegessen|mein auftrag|^hinweise\b/.test(low) ? 'skip' : /einkauf/.test(low) ? 'shop' : /wochenplan|essensplan|speiseplan|\bplan\b/.test(low) ? 'plan'
         : /so antwortest/.test(low) ? 'skip' : /bestand|vorrat|kühl|eisfach|bald|rezept|zutat|geschmack|tagesziel|nährwert|hinweis|zubereitung/.test(low) ? 'other' : null;
       cur = null;
       const dayHead = section === 'plan' && kind !== 'skip' ? parseDay(t) : null;   // "So antwortest du mir" ist kein Sonntag
@@ -2379,6 +2515,13 @@ function parseClaude(text, mode = 'auto') {
       t.keys = ['name', 'qty', 'unit', 'loc', 'bought', 'useBy', 'opened'];
     }
     const has = k => t.keys.includes(k);
+    if (has('code') && has('name') && !has('qty') && !has('dish') && !has('day')) {   // Block "Neue Zutaten"
+      for (const cells of t.rows) {
+        const get = k => { const i = t.keys.indexOf(k); return i >= 0 ? stripMd(cells[i]) : ''; };
+        if (get('name') && !/^[-–—.…]+$/.test(get('name'))) foods.push({ code: asCode(get('code')), name: get('name').slice(0, 80), unit: unitFrom(get('unit'))?.unit || '', pieceG: numIn(get('piece')), protein: numIn(get('protein')), kcal: numIn(get('kcal')), pack: get('pack').replace(/^[-–—]$/, '').slice(0, 60) });
+      }
+      continue;
+    }
     if (has('dish') || (has('day') && has('meal'))) {
       let day = null;
       for (const cells of t.rows) {
@@ -2396,7 +2539,7 @@ function parseClaude(text, mode = 'auto') {
     if (t.section === 'shop' && !(has('loc') || has('useBy') || has('opened'))) {
       t.rows.forEach(cells => {
         const get = k => { const i = t.keys.indexOf(k); return i >= 0 ? stripMd(cells[i]) : ''; };
-        if (get('name')) shop.push({ text: [get('qty'), get('unit'), get('name')].filter(Boolean).join(' '), done: false });
+        if (get('name')) shop.push({ text: [get('qty'), get('unit'), get('name'), asCode(get('code')) ? `[${asCode(get('code'))}]` : ''].filter(Boolean).join(' '), done: false });
       });
       continue;
     }
@@ -2438,11 +2581,15 @@ function parseClaude(text, mode = 'auto') {
         if (c && !rec[key] && stripMd(c).replace(/[-–—?]/g, '')) warnings.push(`${name}: ${label} "${stripMd(c)}" nicht erkannt`);
       }
       rec.openedCell = get('opened');
+      rec.code = asCode(get('code'));
       rec.category = parseCat(stripMd(get('cat')));
       rows.push(rec);
     }
   }
-  return { rows, plan, shop, warnings, partial, hasTable: strict.length + loose.length > 0 };
+  /* "[a8d]" hinter einem Einkauf gehört ins Feld "code", nicht in den Text */
+  const tagged = shop.map(e => { const m = e.text.match(CODE_TAG), code = m ? asCode(m[1]) : '';
+    return code ? { text: e.text.replace(CODE_TAG, ' ').replace(/\s+/g, ' ').trim(), done: e.done, code } : e; });
+  return { rows, plan, shop: tagged, foods, warnings, partial, hasTable: strict.length + loose.length > 0 };
 }
 
 function applyRecord(item, rec) {
@@ -2476,6 +2623,7 @@ function itemFromRecord(rec, items) {
   const data = { name: rec.name, unit, qty: rec.qty ?? 1, category: rec.category || twin?.category || g.category,
     location: rec.location || g.location, bought: rec.bought || today(), useBy: rec.useBy, useByManual: !!rec.useBy };
   if (twin) { data.protein = twin.protein; data.kcal = twin.kcal; if (unit === 'Stk') data.pieceG = twin.pieceG ?? g.pieceG; }
+  if (rec.code) data.code = rec.code;
   const opened = parseOpened(rec.openedCell, null);
   if (opened) data.opened = opened;
   return makeItem(data);
@@ -2501,6 +2649,7 @@ function diffInventory(rows, items = S.items) {
   const passes = [
     (r, i) => normName(r.name) === normName(i.name),
     (r, i) => stemName(r.name) === stemName(i.name),
+    (r, i) => !!r.code && r.code === i.code && r.location === i.location,
     (r, i) => { const a = normName(r.name), b = normName(i.name); return (a.includes(b) || b.includes(a)) && r.location === i.location && (!r.unit || r.unit === i.unit) && ((r.bought && r.bought === i.bought) || (r.useBy && r.useBy === i.useBy)); }
   ];
   for (const test of passes) {
@@ -2537,23 +2686,87 @@ function keepEaten(list, old) {
   const taken = e => e.day === d && eaten.some(o => mealSlot(o.meal) === mealSlot(e.meal) && (mealSlot(e.meal) !== 2 || normName(o.dish) === normName(e.dish)));
   return [...eaten, ...list.filter(e => !taken(e))].sort((a, b) => a.day - b.day || mealSlot(a.meal) - mealSlot(b.meal));
 }
-/* Übernimmt eine Antwort von Claude in S. Rezepte kommen vor dem Plan, damit er sie verknüpfen kann. */
-function applyAnswer({ diff, added, changed, removed, rez, rezOn, plan, planOn, shop, shopOn }) {
-  if (diff) applyDiff({
-    added: diff.added.filter((x, i) => added.has(i)),
-    changed: diff.changed.filter((x, i) => changed.has(i)),
-    removedIds: diff.removed.filter((x, i) => removed.has(i)).map(r => r.item.id)
+/* Prüft Codes und Namen einer Antwort gegen die Zutatenliste, ohne etwas zu ändern. Die App hat das letzte Wort:
+   vergebene Codes werden ersetzt, bekannte Lebensmittel behalten ihren. "choices" sagt, was dasselbe ist. */
+function readAnswer(parsed, recipes = [], choices = {}) {
+  const list = clone(S.lebensmittel), fresh = [], picked = [], values = [], notes = [], map = new Map(), told = new Set();
+  const note = t => { if (!notes.includes(t)) notes.push(t); };
+  const adopt = (name, proposed, data = {}) => {
+    const key = foodKey(name);
+    let f = foodByName(name, list);
+    if (!f && foodById(choices[key], list)) {
+      f = foodById(choices[key], list);
+      picked.push({ key, name, id: f.id, similar: similarFoods(name, S.lebensmittel) });
+      f.aliase = unique([...f.aliase, name]);
+    }
+    if (!f) {
+      f = newFood(name, data.unit, list, proposed);
+      if (proposed && f.id !== proposed) { note(`„${name}“: Code ${proposed} ist schon vergeben, die App nimmt ${f.id}.`); told.add(f.id + proposed); }
+      fresh.push({ id: f.id, key, name: f.name, similar: similarFoods(name, S.lebensmittel) });
+    } else if (proposed && proposed !== f.id && !foodById(proposed, list)) note(`„${name}“ gibt es schon als ${f.name} (${f.id}). Der neue Code ${proposed} wird nicht gebraucht.`);
+    if (proposed && !foodById(proposed, S.lebensmittel) && !map.has(proposed)) map.set(proposed, f.id);
+    f.pack ||= data.pack || '';
+    if ([data.protein, data.kcal, data.pieceG].some(v => v !== null && v !== undefined)) values.push({ name: f.name, protein: data.protein ?? null, kcal: data.kcal ?? null, pieceG: data.pieceG ?? null });
+    return f;
+  };
+  const resolve = (name, code, unit) => {
+    const named = foodByName(name, list), coded = foodById(map.get(code) || code, list);
+    if (named) {
+      if (coded && coded !== named && !told.has(named.id + code)) note(`„${name}“: Code ${code} gehört zu ${coded.name}. Gebucht wird ${named.name}, so wie geschrieben.`);
+      return named;
+    }
+    if (coded && (map.has(code) || similarFoods(name, [coded]).length)) { note(`„${name}“ wird als ${coded.name} gebucht (Code ${coded.id}).`); return coded; }
+    if (coded) note(`„${name}“: Code ${code} gehört zu ${coded.name}. „${name}“ wird deshalb neu angelegt.`);
+    return adopt(name, coded ? '' : code, { unit });
+  };
+  for (const x of parsed.foods || []) adopt(x.name, x.code, x);
+  const book = recipes.map(r => ({ ...r, zutaten: r.zutaten.map(z => zutat(z, resolve(z.artikel, z.code, z.einheit === 'Stück' ? 'Stk' : z.einheit))) }));
+  const rows = parsed.rows.map(rec => {
+    const f = resolve(rec.name, rec.code, rec.unit || guessFood(rec.name).unit);
+    const known = S.items.some(i => stemName(i.name) === stemName(rec.name));
+    return { ...rec, name: known ? rec.name : f.name, code: f.id };
   });
+  const shop = parsed.shop.map(e => {
+    const name = parseShopLine(e.text)?.name || '';
+    const f = !name ? foodById(e.code, list) : e.code ? resolve(name, e.code, parseShopLine(e.text)?.unit) : foodByName(name, list);
+    return f ? { ...e, code: f.id } : e;
+  });
+  return { list, fresh, picked, values, notes, recipes: book, rows, shop };
+}
+function addFoods({ list, values }) {
+  for (const f of list) {
+    const have = S.lebensmittel.find(x => x.id === f.id);
+    if (!have) S.lebensmittel.push(clone(f));
+    else { have.aliase = unique([...have.aliase, ...f.aliase]); have.pack ||= f.pack; }
+  }
+  for (const v of values) {
+    const old = Object.hasOwn(S.naehrwerte, v.name) ? S.naehrwerte[v.name] : {};
+    S.naehrwerte[v.name] = { protein: old.protein ?? v.protein, kcal: old.kcal ?? v.kcal, pieceG: old.pieceG ?? v.pieceG };
+  }
+}
+/* Übernimmt eine Antwort von Claude in S. Erst die Lebensmittel, dann Rezepte, dann der Plan, damit er sie verknüpfen kann. */
+function applyAnswer({ answer, diff, added, changed, removed, rez, rezOn, plan, planOn, shop, shopOn }) {
+  if (answer) addFoods(answer);
+  if (diff) {
+    const fresh = diff.added.filter((x, i) => added.has(i)).map(clone);
+    for (const item of fresh) {   // für Neues zählen die mitgelieferten Werte, nicht die Schätzung nach Namen
+      const v = answer?.values.find(v => v.name === item.name);
+      if (v) { item.protein = v.protein ?? item.protein; item.kcal = v.kcal ?? item.kcal; if (item.unit === 'Stk') item.pieceG = v.pieceG ?? item.pieceG; }
+    }
+    applyDiff({ added: fresh, changed: diff.changed.filter((x, i) => changed.has(i)), removedIds: diff.removed.filter((x, i) => removed.has(i)).map(r => r.item.id) });
+  }
   if (rezOn) mergeRecipes(rez);
   if (planOn) { const old = S.week; S.week = keepEaten(linkPlan(plan), old); }
   if (shopOn) S.shopping = shop.map(e => ({ id: uid(), ...e }));
+  linkCodes(S);
 }
-/* dieselbe Prüfung für den Stand, wie er nach dem Übernehmen wäre, ohne etwas zu ändern */
-function checkAnswer(answer) {
+/* rechnet mit dem Stand, wie er nach dem Übernehmen wäre, ohne etwas zu ändern */
+function afterAnswer(answer, fn) {
   const prev = S; S = clone(prev);
-  try { applyAnswer(answer); return appCheck(); }
+  try { applyAnswer(answer); return fn(); }
   finally { S = prev; }
 }
+const checkAnswer = answer => afterAnswer(answer, appCheck);
 const planKey = list =>JSON.stringify([...list].sort((a, b) => a.day - b.day).map(e => [e.day, e.meal || '', e.dish, e.protein, e.kcal, (e.note || '').replace(/\s+/g, ' ').trim()]));
 const shopKey = list => JSON.stringify(list.map(e => [e.text, !!e.done]));
 
@@ -2596,12 +2809,14 @@ function normalizeState(raw) {
     ...(Array.isArray(e.prep) ? { prep: cleanPrep(e.prep) } : {}),
     ...(typeof e.rezeptId === 'string' && e.rezeptId ? { rezeptId: e.rezeptId.slice(0, 80), portionen: Math.max(1, Math.floor(Number(e.portionen)) || 1) } : {}) }));
   base.rezepte = cleanRecipes(raw.rezepte);
+  base.lebensmittel = cleanFoods(raw.lebensmittel);
   adoptBookings(base);
   for (const [name, v] of Object.entries(isObject(raw.naehrwerte) ? raw.naehrwerte : {})) {
     if (name !== '__proto__' && isObject(v)) base.naehrwerte[name] = { protein: optNum(v.protein), kcal: optNum(v.kcal), pieceG: optNum(v.pieceG) };
   }
   rememberNutrition(base, true);
-  base.shopping = (Array.isArray(raw.shopping) ? raw.shopping : []).filter(e => e && e.text).map(e => ({ id: safeId(e.id), text: String(e.text), done: !!e.done, sample: !!e.sample, ...(e.auto ? { auto: true } : {}) }));
+  base.shopping = (Array.isArray(raw.shopping) ? raw.shopping : []).filter(e => e && e.text).map(e => ({ id: safeId(e.id), text: String(e.text), done: !!e.done, sample: !!e.sample, ...(e.auto ? { auto: true } : {}), ...(asCode(e.code) ? { code: asCode(e.code) } : {}) }));
+  linkCodes(base);
   if (raw.taste) base.taste = {
     likes: (raw.taste.likes || []).map(String), dislikes: (raw.taste.dislikes || []).map(String), notes: String(raw.taste.notes || '') };
   base.lastBackup = isDate(raw.lastBackup) ? raw.lastBackup : null;
@@ -2728,7 +2943,7 @@ const ui = {
   quick: { sel: 0, results: [], picked: null },
   bulk: { rows: [], overrides: new Map(), fromShop: [] },
   einkaufMode: 'single', imp: null, leftOpen: false,
-  openMeal: null, mealPortions: {}, stepsDone: new Set(), task: '', problems: null
+  openMeal: null, mealPortions: {}, stepsDone: new Set(), task: '', problems: null, choices: {}
 };
 
 /* ---------- Effekte ---------- */
@@ -3479,8 +3694,9 @@ MOUNT.einkauf = el => {
 function mountSingle(el) {
   const host = $('#e-single', el);
   const form = itemForm(host, null, { submitLabel: 'Hinzufügen', onSubmit: (d, split) => {
-    const created = createItems(d, split);
+    const created = createItems(d, split), before = new Set(S.lebensmittel.map(f => f.id));
     const { token } = mutate(() => { S.items.push(...created); });
+    setTimeout(() => askSame(before), 50);
     mountSingle(el);
     refresh();
     toast(split && created.length > 1 ? `${d.name}: ${fmtQty(split.rest, d.unit)} Kühlschrank, ${fmtQty(split.frozen, d.unit)} Eisfach` : `${d.name} hinzugefügt (${LOCS[created[0].location]}, bis ${fmtShort(created[0].useBy)})`, { actions: [undoAction(token)] });
@@ -3497,13 +3713,31 @@ function parseBulk() {
     const p = parseShopLine(line);
     if (!p) return null;
     const o = ui.bulk.overrides.get(key) || {};
-    const row = { key, split: true, bought: today(), ...p, ...o };
+    const food = foodById(p.code || ui.bulk.codes?.get(line)) || foodByName(p.name);
+    const info = food ? findNutrition(food.name, food.id) : null;   // Bekanntes behält Namen und Werte
+    const known = food ? { name: food.name, ...(info?.protein != null ? { protein: info.protein } : {}), ...(info?.kcal != null ? { kcal: info.kcal } : {}), ...(info?.pieceG && p.unit === 'Stk' ? { pieceG: info.pieceG } : {}) } : {};
+    const row = { key, split: true, bought: today(), ...p, ...known, ...o };
     const twin = S.items.find(i => normName(i.name) === normName(row.name));
     if (twin && !p.protein) { row.protein = twin.protein; row.kcal = twin.kcal; }
     row.autoUseBy = !('useBy' in o) && !p.useBy;
     if (row.autoUseBy) row.useBy = addDays(row.bought, shelfDays(row.category, row.location, false, row.name));
     return row;
   }).filter(Boolean);
+}
+/* Neu angelegt, sieht aber nach etwas Bekanntem aus: einmal fragen */
+function askSame(known) {
+  const hit = S.lebensmittel.filter(f => !known.has(f.id)).map(f => [f, similarFoods(f.name, S.lebensmittel.filter(x => known.has(x.id)))]).find(x => x[1].length);
+  if (!hit || dlg.open) return;
+  const [f, like] = hit;
+  openDialog('Ist das dasselbe?', `<p class="dlg-text">„${esc(f.name)}“ ist neu (Code ${f.id}). Ist es eines davon?</p>
+    <div class="dlg-actions col">${like.map(x => `<button type="button" class="btn" data-same="${x.id}">Ja, dasselbe wie ${esc(x.name)}</button>`).join('')}<button type="button" class="btn primary" data-same="">Nein, das ist neu</button></div>`, d => {
+    $$('[data-same]', d).forEach(b => b.onclick = () => {
+      const into = b.dataset.same;
+      closeDialog();
+      if (into) { const { token } = mutate(() => mergeFoods(f.id, into)); refresh(); toast('Zusammengelegt', { actions: [undoAction(token)] }); }
+      setTimeout(() => askSame(new Set([...known, f.id])), 80);
+    });
+  });
 }
 function bulkSplit(r) {
   if (!['Fleisch', 'Fisch'].includes(r.category) || r.location !== 'kuehl') return null;
@@ -3559,7 +3793,7 @@ function bulkAdd() {
     const data = { name: r.name, qty: r.qty, unit: r.unit, category: r.category, location: r.location, bought: r.bought, useBy: r.useBy, useByManual: !r.autoUseBy, protein: r.protein, kcal: r.kcal, pieceG, opened: null, portion: null };
     return createItems(data, r.split ? bulkSplit(r) : null);
   });
-  const done = [...ui.bulk.fromShop];
+  const done = [...ui.bulk.fromShop], before = new Set(S.lebensmittel.map(f => f.id));
   const { token } = mutate(() => {
     S.items.push(...created);
     S.shopping = S.shopping.filter(e => !done.includes(e.id));
@@ -3569,6 +3803,7 @@ function bulkAdd() {
   renderBulk();
   go('bestand');
   toast(`${count} ${count === 1 ? 'Artikel' : 'Artikel'} eingeräumt`, { actions: [undoAction(token)] });
+  askSame(before);
 }
 UPDATE.einkauf = el => {
   $$('#e-tabs button', el).forEach(b => b.classList.toggle('active', b.dataset.mode === ui.einkaufMode));
@@ -4307,31 +4542,39 @@ function analyzeImport() {
   ui.imp = null;
   if (!text.trim()) { box.innerHTML = ''; return; }
   const parsed = parseClaude(text);
-  const diff = parsed.rows.length ? diffInventory(parsed.rows) : null;
-  /* unverändert ist ein Plan auch, wenn erst das Verknüpfen und Behalten des Gegessenen wieder den jetzigen ergibt */
-  const plan = parsed.plan.length && planKey(parsed.plan) !== planKey(S.week) && planKey(keepEaten(linkPlan(parsed.plan), S.week)) !== planKey(S.week) ? parsed.plan : null;
-  const shop = parsed.shop.length && shopKey(parsed.shop) !== shopKey(S.shopping) ? parsed.shop : null;
-  /* Rezept-JSON wird auch hier erkannt, allein oder neben den Tabellen. Abhakzeilen der Einkaufsliste stören dabei nicht. */
   const own = text.replace(/^## So antwortest du mir[\s\S]*$/m, '');   // das Beispiel in den Regeln ist kein Rezept
   const book = /"(zutaten|rezepte|schritte)"/.test(own) ? parseRecipes(own.replace(/^[ \t]*[-*] \[[ xX]?\].*$/gm, '')) : null;
-  const rez = book && book.recipes.some(r => JSON.stringify(recipeById(r.id)) !== JSON.stringify(r)) ? book.recipes : null;
+  const answer = readAnswer(parsed, book?.recipes || [], ui.choices);
+  const diff = answer.rows.length ? diffInventory(answer.rows) : null;
+  /* unverändert ist ein Plan auch, wenn erst das Verknüpfen und Behalten des Gegessenen wieder den jetzigen ergibt */
+  const settled = () => afterAnswer({ answer, plan: parsed.plan, planOn: true }, () => { syncLinked(); return planKey(S.week); });   // verknüpfte Mahlzeiten zeigen die Werte der App
+  const plan = parsed.plan.length && planKey(parsed.plan) !== planKey(S.week) && settled() !== planKey(S.week) ? parsed.plan : null;
+  const shop = answer.shop.length && shopKey(answer.shop) !== shopKey(S.shopping) ? answer.shop : null;
+  /* Rezept-JSON wird auch hier erkannt, allein oder neben den Tabellen. Abhakzeilen der Einkaufsliste stören dabei nicht. */
+  const rez = answer.recipes.some(r => JSON.stringify(recipeById(r.id)) !== JSON.stringify(r)) ? answer.recipes : null;
   const broken = book?.errors.length ? recipeErrors('Rezepte nicht übernommen, bitte zuerst korrigieren:', book.errors) : '';
-  if (!diff && !plan && !shop && !rez) {
+  const foods = answer.fresh.length + answer.picked.length;
+  if (!diff && !plan && !shop && !rez && !foods) {
     box.innerHTML = broken || (book || parsed.hasTable || parsed.plan.length || parsed.shop.length
       ? `<div class="note ok">${icon('check')} Alles schon auf diesem Stand, nichts zu ändern.</div>`
       : `<div class="note warn">${icon('clock')} Nichts erkannt. Erwartet wird eine Tabelle mit der Kopfzeile „| Artikel | Menge | Einheit | Lagerort | …“ oder Rezept-JSON.</div>`);
     return;
   }
   const careful = diff && (parsed.partial || (diff.missingCount > 0 && diff.missingCount > S.items.length / 2));
-  ui.imp = { parsed, diff, plan, shop, rez, rezOn: !!rez,
+  ui.imp = { parsed, answer, diff, plan, shop, rez, rezOn: !!rez,
     added: new Set(diff ? diff.added.map((x, i) => i) : []), changed: new Set(diff ? diff.changed.map((x, i) => i) : []),
     removed: new Set(diff ? diff.removed.map((x, i) => [x, i]).filter(([x]) => !(careful && x.missing)).map(([x, i]) => i) : []),
     planOn: !!plan, shopOn: !!shop };
   const line = (group, i, title, detail, on) => `<label class="diff-row"><input type="checkbox" data-g="${group}" data-i="${i}" ${on ? 'checked' : ''}><i>${icon('check')}</i><span><b>${esc(title)}</b><small>${detail}</small></span></label>`;
   let html = broken;
+  if (foods) {
+    const pickRow = (x, chosen) => `<div class="food-new"><span><b>${esc(x.name)}</b><small>${chosen ? 'bekannt unter anderem Namen' : `neu, Code ${x.id}`}</small></span>${x.similar.length ? `<select data-food="${esc(x.key)}" aria-label="${esc(x.name)} zuordnen"><option value="">neu anlegen</option>${x.similar.map(s => `<option value="${s.id}" ${chosen === s.id ? 'selected' : ''}>dasselbe wie ${esc(s.name)}</option>`).join('')}</select>` : ''}</div>`;
+    html += `<div class="diff-group add"><h3>Neue Lebensmittel</h3>${answer.fresh.map(x => pickRow(x, '')).join('')}${answer.picked.map(x => pickRow(x, x.id)).join('')}</div>`;
+  }
+  if (answer.notes.length) html += `<div class="note warn col"><b>Codes geprüft</b>${answer.notes.slice(0, 10).map(n => `<span>${esc(n)}</span>`).join('')}${answer.notes.length > 10 ? `<span>… und ${answer.notes.length - 10} weitere.</span>` : ''}</div>`;
   if (rez) {
     const replaced = rez.filter(r => recipeById(r.id)).length;
-    html += '<div class="diff-group add"><h3>Rezeptbuch</h3>' + line('rez', 0, `${recipeCount(rez.length)} importieren: ${rez.length - replaced} neu, ${replaced} überschrieben`, rez.map(r => `<span class="change">${esc(r.name)}</span>`).join(''), true) + '</div>' + warningNotes(recipeWarnings(rez));
+    html += '<div class="diff-group add"><h3>Rezeptbuch</h3>' + line('rez', 0, `${recipeCount(rez.length)} importieren: ${rez.length - replaced} neu, ${replaced} überschrieben`, rez.map(r => `<span class="change">${esc(r.name)}</span>`).join(''), true) + '</div>' + warningNotes(afterAnswer({ answer }, () => recipeWarnings(rez)));
   }
   if (diff) {
     html += `<div class="diff-sum"><span class="tag add">${diff.added.length} neu</span><span class="tag chg">${diff.changed.length} geändert</span><span class="tag rem">${diff.removed.length} entfernt</span><span class="tag">${diff.same} unverändert</span></div>`;
@@ -4347,15 +4590,19 @@ function analyzeImport() {
   html += `<div id="c-check"></div><div class="form-actions"><button type="button" class="btn primary big" data-act="apply">${icon('check')} <span></span></button></div>`;
   box.innerHTML = html;
   const count = () => {
-    const m = ui.imp, n = m.added.size + m.changed.size + m.removed.size + (m.planOn ? 1 : 0) + (m.shopOn ? 1 : 0) + (m.rezOn ? m.rez.length : 0);
+    const m = ui.imp, n = m.added.size + m.changed.size + m.removed.size + (m.planOn ? 1 : 0) + (m.shopOn ? 1 : 0) + (m.rezOn ? m.rez.length : 0) || m.answer.fresh.length + m.answer.picked.length;
     const b = $('[data-act=apply]', box);
     const onlyRecipes = m.rezOn && n === m.rez.length;
     b.disabled = !n; $('span', b).textContent = !n ? 'Nichts ausgewählt' : onlyRecipes ? `${recipeCount(n)} importieren` : `${n} ${n === 1 ? 'Änderung' : 'Änderungen'} übernehmen`;
     const check = $('#c-check', box);
-    ui.problems = m.plan || m.diff ? checkAnswer(m) : null;
-    check.innerHTML = ui.problems === null ? '' : !ui.problems.length ? `<div class="note ok">${icon('check')} App-Prüfung: Alle offenen Mahlzeiten sind mit dem Bestand gedeckt.</div>`
-      : `<div class="note warn col"><b>App-Prüfung: Das geht danach noch nicht auf</b>${ui.problems.slice(0, 14).map(p => `<span>${esc(p)}</span>`).join('')}${ui.problems.length > 14 ? `<span>… und ${ui.problems.length - 14} weitere.</span>` : ''}<button type="button" class="btn small" data-act="check-copy">${icon('copy')} Meldung für Claude kopieren</button></div>`;
+    const result = m.plan || m.diff ? checkAnswer(m) : null;
+    ui.problems = result?.problems || null;
+    const lines = list => `${list.slice(0, 14).map(p => `<span>${esc(p)}</span>`).join('')}${list.length > 14 ? `<span>… und ${list.length - 14} weitere.</span>` : ''}`;
+    check.innerHTML = !result ? '' : (!result.problems.length ? `<div class="note ok">${icon('check')} <span>App-Prüfung: ${result.buy.length ? 'Alles gedeckt, wenn der Einkauf da ist.' : 'Alle offenen Mahlzeiten sind mit dem Bestand gedeckt.'}</span></div>`
+      : `<div class="note warn col"><b>App-Prüfung: Das geht danach noch nicht auf</b>${lines(result.problems)}<button type="button" class="btn small" data-act="check-copy">${icon('copy')} Meldung für Claude kopieren</button></div>`)
+      + (result.buy.length ? `<div class="note ok col"><b>Kommt mit dem Einkauf</b>${lines(result.buy)}</div>` : '');
   };
+  $$('[data-food]', box).forEach(s => s.onchange = () => { ui.choices = { ...ui.choices, [s.dataset.food]: s.value }; analyzeImport(); });
   $$('input[data-g]', box).forEach(c => c.onchange = () => {
     const g = c.dataset.g, i = Number(c.dataset.i);
     if (g === 'plan') ui.imp.planOn = c.checked;
@@ -4376,7 +4623,9 @@ function applyImport(button) {
   if (m.diff && (m.added.size || m.changed.size || m.removed.size)) parts.push(`${m.added.size} neu, ${m.changed.size} geändert, ${m.removed.size} entfernt`);
   if (m.planOn) parts.push('Wochenplan');
   if (m.shopOn) parts.push('Einkaufsliste');
+  if (m.answer.fresh.length) parts.push(`${m.answer.fresh.length} ${m.answer.fresh.length === 1 ? 'neues Lebensmittel' : 'neue Lebensmittel'}`);
   $('#c-in').value = '';
+  ui.choices = {};
   refresh();
   celebrate(...origin);
   $('#c-diff').innerHTML = `<div class="note ok">${icon('check')} Übernommen: ${esc(parts.join(' · '))}</div>${m.rezOn ? warningNotes(recipeWarnings(m.rez)) : ''}`;
@@ -4429,6 +4678,8 @@ MOUNT.setup = el => {
       <p class="muted">Richtwerte zum Vorbelegen. Für bekannte Lebensmittel wie Skyr, Brot oder Zwiebeln rechnet Mealz mit genaueren Werten; änderst du hier ein Feld, gilt dein Wert. Im Zweifel zählen Packungsdatum, Geruch und Aussehen. Änderungen gelten für neue Einträge.</p>
       <div class="table-wrap"><table class="shelf"><thead><tr><th rowspan="2">Kategorie</th>${Object.values(LOCS).map(l => `<th colspan="2">${l}</th>`).join('')}</tr><tr>${Object.keys(LOCS).map(() => '<th>zu</th><th>offen</th>').join('')}</tr></thead>
       <tbody>${CATS.map(c => `<tr><th>${c}</th>${Object.keys(LOCS).map(l => [0, 1].map(o => `<td><input type="number" min="0" inputmode="numeric" data-shelf="${c}|${l}|${o}" aria-label="${c}, ${LOCS[l]}, ${o ? 'offen' : 'verschlossen'}"></td>`).join('')).join('')}</tr>`).join('')}</tbody></table></div></section>
+    <section class="card pad"><details id="s-foodbox"><summary><b>Zutatenliste</b> <em id="s-foodcount"></em></summary>
+      <p class="muted">Jedes Lebensmittel hat einen festen Code. Darüber wird abgezogen. Ist etwas doppelt, lege es zusammen.</p><ul id="s-foods" class="food-list"></ul></details></section>
     <section class="card pad only-desktop"><h2>Tastatur</h2><div class="keys">${SHORTCUTS.map(([k, t]) => `<span><kbd>${k}</kbd> ${t}</span>`).join('')}</div></section>`;
   $$('[data-set]', el).forEach(i => i.onchange = () => {
     const key = i.dataset.set, v = Number(i.value);
@@ -4443,7 +4694,31 @@ MOUNT.setup = el => {
   $('[data-seg=theme]', el).onclick = e => { const b = e.target.closest('button'); if (b) setTheme(b.dataset.v); };
   $('#s-file', el).onchange = importFile;
 };
+function renderFoods(el) {
+  $('#s-foodcount', el).textContent = S.lebensmittel.length || '';
+  $('#s-foods', el).innerHTML = [...S.lebensmittel].sort((a, b) => a.name.localeCompare(b.name, 'de')).map(f => {
+    const n = findNutrition(f.name, f.id);
+    const facts = [unitLabel(f.unit), n?.pieceG ? `${fmtNum(n.pieceG, 0)} g je Stück` : '', n && n.protein != null && n.kcal != null ? `${fmtNum(n.protein)} g P / ${fmtNum(n.kcal, 0)} kcal` : 'Nährwerte fehlen', f.aliase.length ? `auch: ${f.aliase.join(', ')}` : ''].filter(Boolean).join(' · ');
+    return `<li><code>${f.id}</code><span><b>${esc(f.name)}</b><small>${esc(facts)}</small></span><button type="button" class="btn small ghost" data-join="${f.id}">Zusammenlegen</button></li>`;
+  }).join('') || '<li class="muted">Noch leer.</li>';
+  $$('[data-join]', el).forEach(b => b.onclick = () => joinDialog(b.dataset.join));
+}
+function joinDialog(id) {
+  const f = foodById(id), like = similarFoods(f.name, S.lebensmittel.filter(x => x.id !== id));
+  const others = [...like, ...S.lebensmittel.filter(x => x.id !== id && !like.includes(x)).sort((a, b) => a.name.localeCompare(b.name, 'de'))];
+  openDialog('Zusammenlegen', `<label class="field"><span>„${esc(f.name)}“ ist dasselbe wie</span><select data-into>${others.map(x => `<option value="${x.id}">${esc(x.name)} (${x.id})</option>`).join('')}</select></label>
+    <p class="dlg-text">Bestand, Rezepte und Einkaufsliste bekommen dann Namen und Code des gewählten Eintrags.</p>
+    <div class="dlg-actions"><button type="button" class="btn primary big" data-ok>Zusammenlegen</button></div>`, d => {
+    $('[data-ok]', d).onclick = () => {
+      const into = $('[data-into]', d).value;
+      closeDialog();
+      const { token } = mutate(() => mergeFoods(id, into));
+      refresh(); toast('Zusammengelegt', { actions: [undoAction(token)] });
+    };
+  });
+}
 UPDATE.setup = el => {
+  renderFoods(el);
   renderSync($('#s-sync', el));
   $$('[data-set]', el).forEach(i => { if (document.activeElement !== i) i.value = S.settings[i.dataset.set]; });
   $$('[data-shelf]', el).forEach(i => { const [c, l, o] = i.dataset.shelf.split('|'); if (document.activeElement !== i) i.value = S.settings.shelf[c][l][Number(o)]; });
@@ -4541,7 +4816,8 @@ async function readRemote(cfg) {
   catch (e) { if (e.status === 404) return null; throw e; }
   const text = file.content ? fromBase64(file.content) : await github(cfg.token, path, { raw: true });
   const box = JSON.parse(text);
-  return { sha: file.sha, rev: Number(box.rev) || 0, data: syncData(normalizeState({ ...box.data, version: 1 })), device: box.device || 'anderes Gerät', at: box.at || '' };
+  const old = !box.data?.lebensmittel;   // von einer App ohne Codes geschrieben: die Liste von hier bleibt gültig
+  return { sha: file.sha, rev: Number(box.rev) || 0, old, data: syncData(normalizeState({ ...box.data, version: 1, ...(old ? { lebensmittel: S.lebensmittel } : {}) })), device: box.device || 'anderes Gerät', at: box.at || '' };
 }
 /* GitHub liefert kurz nach dem Schreiben manchmal noch den vorigen Stand. Der darf nie eingearbeitet werden,
    sonst wird Zurückgenommenes oder Verbrauchtes doppelt gerechnet. Deshalb merkt sich jedes Gerät die Versionen. */
@@ -4582,13 +4858,14 @@ async function syncNow(reason = 'auto') {
       if (reason !== 'manual' && uiBusy()) { scheduleSync(4000); return; }
       if (remote && isStale(syncConfig(), remote)) { scheduleSync(2500); return; }   // veraltete Antwort: später nochmal
       let base = stored(SYNC_BASE), local = localData(), changedHere = false;
+      if (base && !base.lebensmittel) base = syncData(normalizeState({ ...base, version: 1 }));   // Stand von vor den Codes
       if (remote && !base) {                       // Speicher dieses Geräts wurde zurückgesetzt
         if (!isBlank(S)) { await chooseStart(cfg, remote); return; }
         adopt(remote.data); keep(SYNC_BASE, remote.data); noteVersion(remote.sha, remote.rev); changedHere = true;
       } else {
         const merged = remote ? mergeData(base, local, remote.data) : local;
         /* erst schreiben, dann hier übernehmen: scheitert das Schreiben, bleibt auf diesem Gerät alles, wie es war */
-        if (!remote || canonData(merged) !== canonData(remote.data)) {
+        if (!remote || remote.old || canonData(merged) !== canonData(remote.data)) {
           try { await writeRemote(cfg, merged, remote); }
           catch (e) { if (e.status === 409 || e.status === 422) { await new Promise(r => setTimeout(r, 900)); continue; } throw e; }
         } else noteVersion(remote.sha, remote.rev);
@@ -4824,7 +5101,7 @@ const ACTIONS = {
     const done = S.shopping.filter(e => e.done);
     ui.einkaufMode = 'bulk'; go('einkauf');
     $('#e-text').value = done.map(e => e.text).join('\n');
-    ui.bulk.fromShop = done.map(e => e.id); ui.bulk.overrides = new Map();
+    ui.bulk.fromShop = done.map(e => e.id); ui.bulk.overrides = new Map(); ui.bulk.codes = new Map(done.filter(e => e.code).map(e => [e.text.trim(), e.code]));
     parseBulk(); renderBulk();
     toast('Kurz prüfen, dann hinzufügen. Die Einträge verschwinden dann von der Liste.');
   },
